@@ -1,0 +1,7 @@
+*.obs text eol=lf
+*.csv text eol=lf
+*.pdf binary
+*.docx binary
+*.png binary
+*.npz binary
+*.npy binary
