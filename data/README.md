@@ -7,12 +7,12 @@ Python 3.12，依赖版本见 [requirements.txt](../requirements.txt)。中文�
 | 用途 | 入口 | 结果 |
 |:---|:---|:---|
 | 依赖 | `python -m pip install -r requirements.txt` | NumPy、SciPy、Matplotlib |
-| 完整实验 | `python run.py` | [13 份 CSV](../results/) 和 [23 幅图](../report/figures/)，中间数组在 build/ |
+| 完整实验 | `python run.py` | 数值表和图件，中间数组在 build/ |
 | 仅重绘 | `python figures.py` | 复用上次完整实验的中间数组 |
 | 数值测试 | `python -m unittest discover -s tests` | 观测、定位、成像和数据完整性 |
-| 原始产品再提取，可选 | `python prepare.py` | 联网传输约 188 MB，覆盖以下五个样本 |
+| 初次获取样本 | `python prepare.py` | 联网传输约 188 MB，覆盖以下五个样本 |
 
-正常实验使用随附的五个文件，无需账户或网络。Linux 下可用 `sha256sum -c data/SHA256SUMS` 对照[发布校验值](SHA256SUMS)。复现实验采用单线程 BLAS 与 OpenMP，环境变量为 `OPENBLAS_NUM_THREADS=1` 和 `OMP_NUM_THREADS=1`。不同数值库、压缩库或字体可能影响末位、存档字节和渲染结果。
+首次运行需联网获取数据。样本齐备后可以离线计算。Linux 下可用 `sha256sum -c data/SHA256SUMS` 对照[发布校验值](SHA256SUMS)。复现实验采用单线程 BLAS 与 OpenMP，环境变量为 `OPENBLAS_NUM_THREADS=1` 和 `OMP_NUM_THREADS=1`。不同数值库、压缩库或字体可能影响末位、存档字节和渲染结果。
 
 ## 无人机实测 GNSS
 
@@ -32,7 +32,7 @@ Berkay Bahadur、Cemali Altuntas、Yasin Demirel、Taylan Ocalan、Tarik Turk，
 
 ### [estuary.npz](estuary.npz)
 
-CPHD 1.0.1，C03，2021-04-04，条带模式，HH。产品已按场景参考点进行补偿。向量和距离门从 0 开始编号，半开区间省略右端点。原始复谱和逐脉冲参数按同一行截取，绝对时间差异见报告 4.5.1 节。
+CPHD 1.0.1，C03，2021-04-04，条带模式，HH。产品已按场景参考点进行补偿。向量和距离门从 0 开始编号，半开区间省略右端点。原始复谱和逐脉冲参数按同一行截取，采用逐向量的相对发射时刻。
 
 | 字段 | 定义 |
 |:---|:---|
@@ -58,4 +58,4 @@ $$
 c=(E-367561.4507370769)/0.8-0.5-10\times512 .
 $$
 
-提取脚本使用在整个局部网格上对 $x,y,1$ 拟合的仿射系数，双线性重采样到米制网格。该映射只适用于本区域。`geo.npy` 保留配准前的像素，实验时统一施加的平移量见 [registration.csv](../results/registration.csv)。同景 GEO 与重建影像共享原始采集，不能提供独立的绝对位置或船速真值。
+提取脚本使用在整个局部网格上对 $x,y,1$ 拟合的仿射系数，双线性重采样到米制网格。该映射只适用于本区域。`geo.npy` 保留配准前的像素，实验时统一施加的平移量见 本地 results/registration.csv。同景 GEO 与重建影像共享原始采集，不能提供独立的绝对位置或船速真值。
