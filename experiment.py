@@ -2,13 +2,12 @@
 from pathlib import Path
 
 import numpy as np
-from scipy.interpolate import CubicSpline, make_interp_spline
-from scipy.signal import savgol_filter, correlate
-from scipy.ndimage import gaussian_filter
+from scipy.interpolate import CubicSpline
+from scipy.signal import savgol_filter
 
 from gnss import DATA
-from sar import (C, K, TIME, backproject, compress, entropy, moving_image,
-                 oversample, pulse_terms, simulate)
+from sar import (C, DR, K, R0, TIME, backproject, compress, entropy, fmcw_profiles, moving_image,
+                 oversample, simulate)
 
 OUT = Path(__file__).resolve().parent / "results"
 BUILD = OUT.parent / "build"
@@ -37,77 +36,61 @@ def tracks(solution, middle):
     return paths
 
 
-def range_stats(pos, ref):
+def range_stats(pos, ref, time=TIME, k=K, weights=None):
     e = np.linalg.norm(pos, axis=1)-np.linalg.norm(ref, axis=1)
-    residual = e - e.mean() - TIME*(TIME @ e)/(TIME @ TIME)
-    return e, residual, abs(np.exp(1j*K*residual).mean())
+    t = time-time.mean()
+    residual = e - e.mean() - t*(t @ e)/(t @ t)
+    return e, residual, abs(np.average(np.exp(1j*k*residual), weights=weights))
 
 
-def estimate_bow(rc, line, r0, dr, k, w, u):
-    """只用图像左半部估计弦线的二次斜距改正量。"""
-    x, y = np.meshgrid(np.arange(-100, 0, 4), np.arange(-90, 91, 3))
-    responses = np.empty((len(line), x.size), np.complex64)
-    for i, term in enumerate(pulse_terms(rc, line, x.ravel(), y.ravel(), r0, dr, k)):
-        responses[i] = term
-    shape = 4*u*(1-u)
-
-    def score(a):
-        phase = np.exp(1j*k*a[:, None]*shape)
-        images = (w*phase).astype("c8") @ responses
-        return np.array([entropy(im) for im in images])
-
-    coarse = np.linspace(-0.5, 0.5, 201)
-    cost = score(coarse)
-    fine = coarse[cost.argmin()] + np.arange(-10, 11)*0.0005
-    best = fine[score(fine).argmin()]
-    return best*shape, coarse, cost
-
-
-def sensitivity(rc, track, x, y, r0, dr, k, w, u, reference):
-    """在实测回波的成像几何中注入正、负二次斜距误差，保持脉冲与权重不变。"""
-    q = 4*u*(1-u)
-    q = (q-q.mean())/q.std()
-    rows = []
-    for mm in (-20, -12, -8, -4, -2, -1, 0, 1, 2, 4, 8, 12, 20):
-        e = q*mm/1000
-        eta = abs(np.average(np.exp(1j*k*e), weights=w))
-        im = backproject(rc, track, x, y[:, None], r0-e, dr, k, w) if mm else reference
-        peak = 20*np.log10(abs(im).max()/abs(reference).max())
-        rows.append([mm, eta, peak, entropy(im)])
-    return np.array(rows)
+def survey_tracks(pos, counts, pri):
+    """将实测航迹投影到局部地面，x 指向选定区域，y 垂直于 x。"""
+    t = (counts-counts[0])*pri
+    if not np.all(np.diff(counts) == 1) or len(pos) != len(t):
+        raise ValueError("扫频时刻与位置节点不一致")
+    center = np.array([970., -636., 0.])
+    u = center/np.linalg.norm(center)
+    axes = np.array([u, [-u[1], u[0], 0], [0., 0., 1.]])
+    p = (pos - [*pos[:-1, :2].astype(float).mean(0), 0.] - center) @ axes.T
+    # 多留的一个位置节点使所有插值曲线覆盖最后一发扫频。
+    full = p[:-1]
+    dt = t[:-1]-t[:-1].mean()
+    line = full.mean(0)+dt[:, None]*(dt @ full)/(dt @ dt)
+    paths = {"line": line}
+    for hz in (0.5, 1, 2.5, 5):
+        step = round(1/(hz*pri))
+        paths[str(hz)] = CubicSpline(t[::step], p[::step])(t[:-1])
+    paths["full"] = full
+    return t[:-1], paths
 
 
 def measured(data=DATA):
-    with np.load(data / "estuary.npz") as d:
-        pos = (d["tx"]+d["rx"])/2
-        offset = np.array([-650., 2840., -(650**2+2840**2)/12742000])
-        track = (pos-d["origin"]) @ d["axes"].T-offset
-        t = d["t"]
-        u = (t-t[0])/(t[-1]-t[0])
-        line = track[0]+u[:, None]*(track[-1]-track[0])
-        idx = np.array([0, len(t)//2, len(t)-1])
-        curve = make_interp_spline(u[idx], track[idx], k=2)(u)
-        r0 = np.linalg.norm(pos-d["srp"], axis=1)+d["gate"]*d["dr"]
-        rc = oversample(d["rc"])
-        w = np.hanning(len(t))*d["valid"]
-        x, y = np.arange(-120, 121), np.arange(-100, 101)
-        dr, k = d["dr"]/4, 4*np.pi*d["fc"]/C
-        delta, grid, cost = estimate_bow(rc, line, r0, dr, k, w, u)
-        out = dict(x=x, y=y, t=t-t.mean(), delta=delta, grid=grid, cost=cost)
-        for name, p in (("chord", line), ("auto", line), ("curve", curve), ("full", track)):
-            correction = delta if name == "auto" else 0
-            out[name] = backproject(rc, p, x, y[:, None], r0-correction, dr, k, w)
-            out[name+"_error"] = np.linalg.norm(p, axis=1)-np.linalg.norm(track, axis=1)+correction
-        out["gate"] = backproject(rc, track, x, y[:, None], r0, dr, k, w, phase_pos=line)
-        out["phase"] = backproject(rc, line, x, y[:, None], r0, dr, k, w, phase_pos=track)
-        out["sensitivity"] = sensitivity(rc, track, x, y, r0, dr, k, w, u, out["full"])
-    geo = np.load(data / "geo.npy")
-    # 配准也避开右侧检验区域，另留 20 m 缓冲。
-    a, b = [gaussian_filter(abs(im[:, x < -20]), 2) for im in (out["full"], geo)]
-    cc = correlate(a-a.mean(), b-b.mean(), mode="same")
-    shift = np.array(np.unravel_index(cc.argmax(), cc.shape))-np.array(cc.shape)//2
-    out.update(geo=geo, shift=shift)
-    return out
+    with np.load(data / "sweeps.npz") as d:
+        t, paths = survey_tracks(d["pos"], d["counts"], float(d["pri"]))
+        rc, r0, dr = fmcw_profiles(d["beat"], float(d["fs"]), float(d["bw"]))
+        k = 4*np.pi*float(d["fc"])/C
+    x, y = np.arange(-240, 241)/5, np.arange(-120, 121)*0.4
+    w = np.hanning(len(t))
+    images = {}
+    stats = []
+    for name, pos in paths.items():
+        _, residual, eta = range_stats(pos, paths["full"], t, k, w)
+        stats.append((name, 1000*residual.std(), eta))
+        images[name] = backproject(rc, pos, x, y[:, None], r0, dr, k, w)
+    for name, gate, phase in [("gate", "full", "line"), ("phase", "line", "full")]:
+        images[name] = backproject(rc, paths[gate], x, y[:, None], r0, dr, k, w, phase_pos=paths[phase])
+    return x, y, images, stats
+
+
+def two_points():
+    """等距双点共用回波，只改相干积累时间。"""
+    pos = np.tile(CENTER, (len(TIME), 1))
+    pos[:, 0] = 18*TIME
+    rc = oversample(compress(simulate(pos, [(-0.25, 0., 1.), (0.25, 0., 1.)])))
+    x = np.arange(-150, 151)/100
+    short = abs(TIME) < 0.5
+    return (R0 + np.arange(rc.shape[1])*DR/4, abs(rc[len(TIME)//2]), x,
+            abs(backproject(rc[short], pos[short], x, 0.)), abs(backproject(rc, pos, x, 0.)))
 
 
 def point_case(sol, middle):

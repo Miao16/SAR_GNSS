@@ -1,5 +1,6 @@
 """距离压缩、时域反投影和聚焦度量。长度用米，时间用秒。"""
 import numpy as np
+from scipy.fft import rfft
 from scipy.signal import fftconvolve, resample
 
 from gnss import C
@@ -39,16 +40,32 @@ def oversample(profiles):
     return resample(profiles, 4*profiles.shape[1], axis=1)
 
 
+def fmcw_profiles(beat, fs, bw):
+    """实测差频信号。保留覆盖成像区的距离门，四倍补零减小插值误差。"""
+    m = beat.shape[1]
+    dr = C/(8*bw)
+    j = np.arange(int(1100/dr), int(1230/dr))
+    f = fs*j/(4*m)
+    # 相位基准移到扫频中心，同时校正残余视频相位。
+    phasor = np.exp(-1j*np.pi*(j/4 + f**2*m/(fs*bw))).astype("complex64")
+    window = np.hamming(m+1)[:-1].astype("float32")
+    profiles = np.empty((len(beat), len(j)), "complex64")
+    for i in range(0, len(beat), 64):
+        spectrum = rfft(beat[i:i+64]*window, n=4*m, norm="forward")
+        profiles[i:i+64] = spectrum[:, j].conj()*phasor
+    # 采用数据作者给出的 0.5 m 等效系统距离延迟。
+    return profiles, j[0]*dr - 0.5, dr
+
+
 def pulse_terms(profiles, pos, x, y, r0, dr, k, phase_pos=None):
-    """r0 是第 0 距离门对应的单程斜距，实测 CPHD 中随脉冲变化。"""
+    """每个脉冲对候选像素的复贡献。r0 为首个距离门对应的单程斜距。"""
     n = len(pos)
     if len(profiles) != n or n == 0 or dr <= 0:
         raise ValueError("回波、轨迹或距离门不匹配")
     if phase_pos is not None and phase_pos.shape != pos.shape:
         raise ValueError("包络轨迹与相位轨迹的采样不匹配")
-    r0 = np.broadcast_to(r0, (n,))
     for i, (px, py, pz) in enumerate(pos):
-        r = np.sqrt((px-x)**2 + (py-y)**2 + pz**2) - r0[i]
+        r = np.sqrt((px-x)**2 + (py-y)**2 + pz**2) - r0
         q = r/dr
         if q.min() < 0 or q.max() >= profiles.shape[1]-1:
             raise ValueError("成像区域越出距离门")
@@ -58,7 +75,7 @@ def pulse_terms(profiles, pos, x, y, r0, dr, k, phase_pos=None):
         # 消融实验单独更换相位所用的轨迹，保留上面的包络取样。
         if phase_pos is not None:
             px, py, pz = phase_pos[i]
-            r = np.sqrt((px-x)**2 + (py-y)**2 + pz**2) - r0[i]
+            r = np.sqrt((px-x)**2 + (py-y)**2 + pz**2) - r0
         yield s*np.exp(1j*k*r)
 
 

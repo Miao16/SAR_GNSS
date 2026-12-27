@@ -1,20 +1,20 @@
 """从原始公开产品提取本实验的小样本。日常运行直接用 data/。"""
+import json
 from hashlib import sha256
 from http.client import IncompleteRead
-from zlib import decompress
 from io import BytesIO
 from itertools import islice
 from pathlib import Path
+from struct import unpack_from
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
-from xml.etree import ElementTree
+from zlib import decompressobj
 
 import numpy as np
-from scipy.fft import ifft, ifftshift
-from scipy.ndimage import map_coordinates
 
-SCENE = "CAPELLA_C03_SM_CPHD_HH_20210404125915_20210404125919"
-RADAR_URL = f"https://capella-open-data.s3.amazonaws.com/data/2021/4/4/{SCENE}/{SCENE}.cphd"
+RADAR_URL = "https://hforsten.com/sar.safetensors.zip"
+RADAR_HASH = "c0a38baf43b5586f53f4ea3a81594f8d5d1621e1740508b83b9b3677b8f264ed"
+RADAR_BYTES = 54 * 1024**2
 DATA = Path(__file__).resolve().parent / "data"
 ZIP_URL = "https://zenodo.org/records/18981905/files/6.Example.zip?download=1"
 ZIP_HASH = "b65d5c0a64182a3900b96047353c94dd2facbb5a89253510b1a2c36fc6fb2212"
@@ -98,74 +98,57 @@ def prepare_flight(raw):
     (DATA / "photo.csv").write_text("\n".join(rows) + "\n", encoding="ascii", newline="\n")
 
 
-def part(start, size, url=RADAR_URL):
-    end = start + size - 1
-    req = Request(url, headers={"Range": f"bytes={start}-{end}"})
-    for attempt in range(3):
-        try:
-            with urlopen(req, timeout=120) as r:
-                if r.status != 206 or not r.headers.get("Content-Range", "").startswith(f"bytes {start}-{end}/"):
-                    raise ValueError("服务器未返回指定片段")
-                return r.read()
-        except (OSError, IncompleteRead):
-            if attempt == 2:
-                raise
+def radar_prefix():
+    block = 6 * 1024**2
+    buf = bytearray()
+    for start in range(0, RADAR_BYTES, block):
+        end = start + block - 1
+        req = Request(RADAR_URL, headers={"Range": f"bytes={start}-{end}"})
+        for attempt in range(3):
+            try:
+                with urlopen(req, timeout=120) as r:
+                    if r.status != 206 or not r.headers.get("Content-Range", "").startswith(f"bytes {start}-{end}/"):
+                        raise ValueError("服务器未返回指定的扫频数据片段")
+                    chunk = r.read()
+                    if len(chunk) != block:
+                        raise OSError("扫频数据不完整")
+                    buf.extend(chunk)
+                break
+            except (OSError, IncompleteRead):
+                if attempt == 2:
+                    raise
+    return buf
 
 
-def prepare_radar():
-    # 仅此产品的 CPHD 1.0.1 固定布局，偏移、端序和单位见原始 XML。
-    header = part(0, 11968)
-    if sha256(header).hexdigest() != "7af80b675f6c268e475b34eea89ae26c5a56a4c4d87615de5713269cb397daf6":
-        raise ValueError("CPHD 头与目标产品不符")
-    xml = ElementTree.fromstring(header[1024:1024+10903])
+def prepare_radar(raw):
+    """Forstén 无人机样例。仅解压前 4 s 回波，保留末端的额外位置节点。"""
+    if sha256(raw).hexdigest() != RADAR_HASH:
+        raise ValueError("无人机雷达样例校验失败")
+    offset = 30 + sum(unpack_from("<HH", raw, 26))
+    n = 4000
+    # 此版本首个 ZIP 条目为 safetensors，回波起点在未压缩文件的 1434088 字节处。
+    buf = decompressobj(-15).decompress(raw[offset:], 1434088 + n*19880*2)
+    start = 8 + int.from_bytes(buf[:8], "little")
+    header = json.loads(buf[8:start])
+    meta = header["__metadata__"]
 
-    def vector(name):
-        return np.array([float(x.text) for x in xml.find(".//{*}"+name)])
+    def array(key, dtype, rows):
+        dim = header[key]["shape"][1:]
+        off = start + header[key]["data_offsets"][0]
+        size = rows * int(np.prod(dim))
+        return np.frombuffer(buf, dtype=dtype, count=size, offset=off).reshape(rows, *dim)
 
-    axes = np.array([vector("uIAX"), vector("uIAY")])
-    axes = np.vstack((axes, np.cross(*axes)))
-    first, n, width = 20480, 6144, 6147
-    raw = part(11968+first*256, n*256)
-    if sha256(raw).hexdigest() != "8b80b1ef8abd256845b5be1455737c79d48a77243ae0b68b1c3ef11fa05689b4":
-        raise ValueError("逐脉冲参数校验失败")
-    p = np.frombuffer(raw, ">f8").reshape(n, 32)
-    valid = p[:, 31].view(">i8") == 1
-    fc = p[0, 29] + (width//2)*p[0, 30]
-    dr = 299792458/(2*width*p[0, 30])
-    digest = sha256()
-    rc = np.empty((n, 224), np.complex64)
-    for i in range(0, n, 512):
-        raw = part(10095296+(first+i)*width*4, 512*width*4)
-        digest.update(raw)
-        spectrum = np.frombuffer(raw, ">i2").astype("f4").view("c8").reshape(512, width)
-        spectrum *= p[i:i+512, 17, None]
-        rc[i:i+512] = ifft(ifftshift(spectrum, axes=1), axis=1)[:, 320:544]
-    if digest.hexdigest() != "99c142bc9e224de69f3934b9b83db021dafc1482e21941e6813bf69ab3574991":
-        raise ValueError("相位历史校验失败")
-    rc[~valid] = 0
-    np.savez_compressed(DATA / "estuary.npz", rc=rc, t=p[:, 0], tx=p[:, 1:4], rx=p[:, 8:11],
-                        srp=p[:, 14:17], valid=valid, origin=vector("ECF"), axes=axes,
-                        fc=fc, dr=dr, gate=320)
-
-
-def prepare_geo():
-    """同景 GEO 只用于核对成像，仅读取第 21 行的两块相邻 TIFF 瓦片。"""
-    url = RADAR_URL.replace("_CPHD_", "_GEO_").replace(".cphd", ".tif")
-    buf = part(70314828, 624695, url)
-    if sha256(buf).hexdigest() != "e8eb79ca8eb90398b2fed12c46c78057f8dd28ec931d0ddd3216df2832ffa11f":
-        raise ValueError("GEO 影像校验失败")
-    geo = np.hstack([np.frombuffer(decompress(b), "<u2").reshape(512, 512)
-                     for b in (buf[:316664], buf[316664:])])
-    # 同景局部米制坐标到 UTM 51N 瓦片像素中心的仿射变换，推导见 data/README.md。
-    x, y = np.meshgrid(np.arange(-120, 121), np.arange(-100, 101))
-    row = 291.770400 - 0.272379828*x - 1.21970844*y
-    col = 379.404279 + 1.21970855*x - 0.272379748*y
-    np.save(DATA / "geo.npy", map_coordinates(geo.astype("f"), (row, col), order=1))
+    pos = array("pos", "<f4", n+1)
+    counts = array("counts", "<i4", n+1)
+    beat = array("data", "<i2", n)[:, 0]
+    if not np.all(np.diff(counts) == 1) or not np.isfinite(pos).all():
+        raise ValueError("扫频计数不连续或位置缺失")
+    np.savez(DATA / "sweeps.npz", beat=beat, pos=pos, counts=counts, pri=float(meta["pri"]),
+             bw=float(meta["bw"]), fs=float(meta["fsample"]), fc=float(meta["fc"]))
 
 
 if __name__ == "__main__":
     DATA.mkdir(exist_ok=True)
     with urlopen(ZIP_URL, timeout=120) as response:
         prepare_flight(response.read())
-    prepare_radar()
-    prepare_geo()
+    prepare_radar(radar_prefix())

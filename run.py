@@ -8,7 +8,7 @@ from scipy.signal import find_peaks
 from experiment import (BUILD, MIDDLE, OUT, boat_case, error_shapes, estimate_speed, measured,
                         point_case, point_maps, range_stats, scatterers, tracks)
 from gnss import solve
-from sar import (K, T, TIME, compress, contrast, entropy, moving_image, oversample, simulate)
+from sar import K, T, TIME, backproject, compress, contrast, entropy, moving_image, oversample, simulate
 
 CENTERS = range(T//2, 120, T)
 
@@ -59,14 +59,18 @@ def mainlobe(x, cut):
 
 
 def points(sol):
-    stats = []
+    stats, pairs = [], []
     for mid in CENTERS:
         rows, cuts, rc, x, pos, raw = point_case(sol, mid)
         stats.extend(rows)
+        for gate in ("spp", "gps"):
+            for phase in ("spp", "gps"):
+                cut = cuts[gate] if gate == phase else abs(backproject(rc, pos[gate], x, 0., phase_pos=pos[phase]))
+                pairs.append([mid, gate, phase, 20*np.log10(cut.max()/cuts["spp"].max())])
         if mid == MIDDLE:
             np.savez(BUILD / "point.npz", **point_maps(rc, pos))
             np.savez(BUILD / "cuts.npz", x=x, **cuts)
-            np.savez(BUILD / "raw.npz", raw=raw, profiles=rc[:, ::4])
+            np.savez(BUILD / "raw.npz", raw=raw, profiles=rc)
             errors = error_shapes(rc, pos["gal"], x)
             np.savez(BUILD / "errors.npz", x=x, **errors)
             table("shapes", "error peak_db offset_m coherence",
@@ -75,6 +79,7 @@ def points(sol):
                    for k, v in errors.items() if not k.endswith("_error")])
             table("resolution", "method width_m pslr_db islr_db",
                   [[k, *mainlobe(x, cuts[k])] for k in ("gps", "gal")])
+    table("channels", "center_s gate phase gain_db", pairs)
     table("points", "center_s method residual_mm coherence peak_db offset_m fraction", stats)
 
 
@@ -117,29 +122,23 @@ def cross_motion(sol):
            for key, vx, vy, im in (("along", v, 0., wrong), ("both", 2.73, 0.25, right))])
 
 
-def estuary():
-    a = measured()
-    table("sensitivity", "signed_rms_mm coherence peak_db entropy", a["sensitivity"])
-    np.savez(BUILD / "real.npz", **a)
-    aligned = np.roll(a["geo"], a["shift"], axis=(0, 1))
-    if np.max(abs(a["shift"])) >= 20:
-        raise ValueError("配准平移超出评估边界")
+def airborne():
+    x, y, images, stats = measured()
+    np.savez(BUILD / "airborne.npz", x=x, y=y, **images)
+    table("nodes", "method residual_mm coherence", stats)
+    baseline = abs(images["line"]).max()
+    table("airborne", "method gain_db entropy contrast",
+          [[name, 20*np.log10(abs(im).max()/baseline), entropy(im), contrast(im)]
+           for name, im in images.items()])
     rows = []
-
-    def corr(im, ref, left=20):
-        region = np.s_[20:-20, left:-20]
-        return np.corrcoef(abs(im[region]).ravel(), ref[region].ravel())[0, 1]
-
-    for key in ("chord", "auto", "curve", "full"):
-        im = a[key]
-        rows.append([key, abs(a[key+"_error"]).max(), 20*np.log10(abs(im).max()/abs(a["full"]).max()),
-                     entropy(im), contrast(im), corr(im, a["geo"]), corr(im, aligned),
-                     entropy(im[:, 121:]), corr(im, aligned, 121)])
-    table("estuary", "method max_error_m peak_db entropy contrast corr_raw corr_aligned H_right corr_right", rows)
-    table("ablation", "method peak_db entropy contrast corr_right",
-          [[key, 20*np.log10(abs(a[key]).max()/abs(a["full"]).max()), entropy(a[key]),
-            contrast(a[key]), corr(a[key], aligned, 121)] for key in ("chord", "gate", "phase", "full")])
-    table("registration", "dx_m dy_m estimated_bow_m", [[*a["shift"][::-1], a["delta"].max()]])
+    for side_y, iy in (("-", y < 0), ("+", y >= 0)):
+        for side_x, ix in (("-", x < 0), ("+", x >= 0)):
+            patch = np.ix_(iy, ix)
+            a, b = images["line"][patch], images["full"][patch]
+            rows.append([side_x, side_y, a.size, 20*np.log10(abs(b).max()/abs(a).max()),
+                         entropy(a), entropy(b), contrast(a), contrast(b)])
+    assert sum(row[2] for row in rows) == x.size*y.size
+    table("regions", "x y pixels gain_db H_line H_full C_line C_full", rows)
 
 
 if __name__ == "__main__":
@@ -151,7 +150,7 @@ if __name__ == "__main__":
     navigation(s)
     sampling(s)
     points(s)
-    estuary()
+    airborne()
     cross_motion(s)
     speed_check(s)
     boats(s)
