@@ -5,7 +5,7 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.signal import find_peaks
 
-from experiment import (BUILD, MIDDLE, OUT, boat_case, error_shapes, estimate_speed, measured,
+from experiment import (BUILD, MIDDLE, OUT, PAIR, boat_case, error_shapes, estimate_speed, measured,
                         point_case, point_maps, range_stats, scatterers, tracks)
 from gnss import solve
 from sar import K, T, TIME, backproject, compress, contrast, entropy, moving_image, oversample, simulate
@@ -58,15 +58,30 @@ def mainlobe(x, cut):
     return width, 20*np.log10(side.max()/main.max()), 10*np.log10((side@side)/(main@main))
 
 
+def pair_score(x, cut):
+    peaks = find_peaks(cut)[0]
+    if len(peaks) < 2:
+        return np.nan, np.nan, 0
+    idx = peaks[np.argsort(cut[peaks])[-2:]]
+    error = max(abs(np.sort(x[idx]) - [a for a, _, _ in PAIR]))
+    dip = 20*np.log10(cut[idx].min()/max(cut[x == 0].item(), 1e-30))
+    return error, dip, int(error <= 0.10 and dip >= 3)
+
+
 def points(sol):
-    stats, pairs = [], []
+    stats, channels, scores, profiles = [], [], [], []
     for mid in CENTERS:
         rows, cuts, rc, x, pos, raw = point_case(sol, mid)
         stats.extend(rows)
         for gate in ("spp", "gps"):
             for phase in ("spp", "gps"):
                 cut = cuts[gate] if gate == phase else abs(backproject(rc, pos[gate], x, 0., phase_pos=pos[phase]))
-                pairs.append([mid, gate, phase, 20*np.log10(cut.max()/cuts["spp"].max())])
+                channels.append([mid, gate, phase, 20*np.log10(cut.max()/cuts["spp"].max())])
+        pair = oversample(compress(simulate(pos["gal"], PAIR, seed=mid)))
+        for name, path in pos.items():
+            cut = abs(backproject(pair, path, x, 0.))
+            scores.append([mid, name, *pair_score(x, cut)])
+            profiles.append(cut[abs(x) <= 1])
         if mid == MIDDLE:
             np.savez(BUILD / "point.npz", **point_maps(rc, pos))
             np.savez(BUILD / "cuts.npz", x=x, **cuts)
@@ -79,7 +94,9 @@ def points(sol):
                    for k, v in errors.items() if not k.endswith("_error")])
             table("resolution", "method width_m pslr_db islr_db",
                   [[k, *mainlobe(x, cuts[k])] for k in ("gps", "gal")])
-    table("channels", "center_s gate phase gain_db", pairs)
+    np.savez(BUILD / "pairs.npz", x=x[abs(x) <= 1], profiles=profiles)
+    table("pairs", "center_s method error_m dip_db resolved", scores)
+    table("channels", "center_s gate phase gain_db", channels)
     table("points", "center_s method residual_mm coherence peak_db offset_m fraction", stats)
 
 

@@ -7,7 +7,7 @@ import numpy as np
 
 from experiment import estimate_speed, point_case, range_stats, scatterers, survey_tracks, tracks, two_points
 from gnss import C, DATA, fix, read_obs, solve, tdcp
-from run import mainlobe
+from run import mainlobe, pair_score
 from prepare import prepare_flight, prepare_radar
 from sar import DR, FC, R0, TIME, backproject, compress, entropy, fmcw_profiles, oversample, simulate
 
@@ -87,6 +87,14 @@ class ImagingTest(unittest.TestCase):
             side = sign*x > 0
             self.assertAlmostEqual(x[side][full[side].argmax()], sign*0.25, delta=0.02)
         self.assertLess(full[x == 0].item(), 0.4*full.max())
+        self.assertEqual(pair_score(x, full)[2], 1)
+        self.assertEqual(pair_score(x, short)[2], 0)
+
+    def test_pair_requires_both_position_and_contrast(self):
+        x = np.arange(-2, 3)/4
+        self.assertEqual(pair_score(x, np.array([0., 1., .8, 1., 0.]))[2], 0)
+        self.assertEqual(pair_score(2*x, np.array([0., 1., .1, 1., 0.]))[2], 0)
+        self.assertEqual(pair_score(x, np.array([0., 1., .5, .2, 0.]))[2], 0)
 
     @with_samples
     def test_power_window_includes_both_endpoints(self):

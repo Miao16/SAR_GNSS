@@ -242,6 +242,22 @@ def point_figures():
 
 
 def statistics():
+    with np.load(BUILD / "pairs.npz") as d:
+        x, profiles = d["x"], d["profiles"]
+    rows = np.genfromtxt(OUT / "pairs.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
+    t = rows["center_s"][rows["method"] == "gal"]
+    ref = profiles[rows["method"] == "gal"].max(axis=1, keepdims=True)
+    dx, dt = np.diff(x)[0]/2, np.diff(t)[0]/2
+    fig, axs = plt.subplots(1, 3, figsize=(6.25, 3.35), sharey=True)
+    for ax, key in zip(axs, ("spp", "gps", "gal")):
+        im = ax.imshow(db(profiles[rows["method"] == key], ref), aspect="auto", origin="lower",
+                       extent=(x[0]-dx, x[-1]+dx, t[0]-dt, t[-1]+dt),
+                       vmin=-32, vmax=0, cmap="magma", interpolation="nearest")
+        ax.set(title=LABEL[key], xlabel="沿航向 / m")
+    axs[0].set_ylabel("孔径中心时刻 / s")
+    fig.colorbar(im, ax=axs, pad=.02, label="相对幅度 / dB")
+    save(fig, "pairs")
+
     d = np.genfromtxt(OUT / "points.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
     fig, (a, b) = plt.subplots(2, 1, figsize=(6.25, 4.25), sharex=True)
     for key in METHODS[:-1]:

@@ -14,6 +14,8 @@ Berkay Bahadur、Cemali Altuntas、Yasin Demirel、Taylan Ocalan、Tarik Turk，
 
 所选航次没有随附雷达回波。点目标和 21 点船舶为模拟场景，基带复回波按固定随机种子生成。Galileo 与 GPS 共享接收机，同时缺失的运动无法由两条轨迹的差异识别。
 
+双点沿航向位于 −0.25 m 和 0.25 m。`results/pairs.csv` 记录最强两峰中较大的位置偏差，以及弱峰相对于几何中点的幅度差。两峰偏差均不超过 0.10 m 且幅度差达到 3 dB 时，`resolved` 为 1。
+
 ## 无人机实测雷达与位置
 
 Henrik Forstén 的 [torchbp 样例说明](https://github.com/Ttl/torchbp/tree/master/examples)、[雷达数据](https://hforsten.com/sar.safetensors.zip)、[处理示例](https://github.com/Ttl/torchbp/blob/master/examples/sar_process_safetensor_gpga.py)与[无人机系统介绍](https://hforsten.com/homemade-polarimetric-synthetic-aperture-radar-drone.html)。原始雷达包未见明确的再分发许可，仅提供来源和提取方法。该航次与前述 GNSS 实验不同。

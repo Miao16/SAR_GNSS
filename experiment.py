@@ -13,6 +13,7 @@ OUT = Path(__file__).resolve().parent / "results"
 BUILD = OUT.parent / "build"
 MIDDLE = 62
 CENTER = np.array([0., -480., 150.])
+PAIR = ((-0.25, 0., 1.), (0.25, 0., 1.))
 METHODS = ["line", "spp", "smooth", "gps", "gal"]
 
 
@@ -86,7 +87,7 @@ def two_points():
     """等距双点共用回波，只改相干积累时间。"""
     pos = np.tile(CENTER, (len(TIME), 1))
     pos[:, 0] = 18*TIME
-    rc = oversample(compress(simulate(pos, [(-0.25, 0., 1.), (0.25, 0., 1.)])))
+    rc = oversample(compress(simulate(pos, PAIR)))
     x = np.arange(-150, 151)/100
     short = abs(TIME) < 0.5
     return (R0 + np.arange(rc.shape[1])*DR/4, abs(rc[len(TIME)//2]), x,
