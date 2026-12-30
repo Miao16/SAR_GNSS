@@ -10,7 +10,7 @@ from scipy.interpolate import CubicSpline
 from experiment import (BUILD, MIDDLE, METHODS, OUT, range_stats, scatterers,
                         survey_tracks, tracks, two_points)
 from gnss import DATA, solve
-from sar import BW, C, DR, K, R0, TIME, pulse_terms
+from sar import BW, C, DR, K, R0, TIME, backproject, pulse_terms
 
 FIG = Path(__file__).resolve().parent / "report/figures"
 INK, ORANGE, SKY, GREEN = "#000000", "#E69F00", "#56B4E9", "#009E73"
@@ -164,11 +164,73 @@ def branches():
     save(fig, "branches")
 
 
+def study_design():
+    fig, axes = plt.subplots(1, 2, figsize=(6.25, 3.9))
+    lanes = [
+        ("实测 GNSS 驱动的点目标仿真", "机载 GNSS 观测（5 Hz，120 s）", "GPS 伪距定位\n载波辅助定位",
+         "Galileo 参考航迹\n点目标仿真回波", "30 个孔径内配对比较", "峰值、峰位与双点分辨", BLUE),
+        ("实测雷达回波成像", "4 000 次扫频与同步位置（4 s）", "匀速直线航迹\n逐扫频位置",
+         "实测差频信号\n复距离像", "同一测区内比较", "峰值、图像熵与对比度", GREEN)]
+    for ax, (title, source, paths, echo, scope, metrics, color) in zip(axes, lanes):
+        ax.set(xlim=(0, 10), ylim=(0, 13))
+        ax.axis("off")
+
+        def block(x, y, width, height, label, edge):
+            ax.add_patch(plt.Rectangle((x-width/2, y-height/2), width, height,
+                                       fc="white", ec=edge, lw=.85))
+            ax.text(x, y, label, ha="center", va="center", linespacing=1.45, fontsize=9.5)
+
+        ax.text(5, 12.5, title, ha="center", color=color, fontsize=11)
+        block(5, 11, 9.6, 1.2, source, color)
+        for x, label in [(2.45, paths), (7.55, echo)]:
+            block(x, 8.35, 4.5, 2, label, color)
+            for start, end in [(10.4, 9.35), (7.35, 6.3)]:
+                ax.annotate("", (x, end), (x, start), arrowprops={"arrowstyle": "->", "lw": .9})
+        block(5, 4.84, 9.6, 2.92, "", INK)
+        ax.text(5, 5.65, "反投影中的四种航迹组合", ha="center", va="center")
+        for x, name, c in [(2.7, "距离取样", ORANGE), (7.3, "相位校正", BLUE)]:
+            block(x, 4.33, 4.1, 1.18, name, c)
+        ax.annotate("", (5, 2.32), (5, 3.38), arrowprops={"arrowstyle": "->", "lw": .9})
+        block(5, 1.25, 9.6, 2.14, scope+"\n"+metrics, color)
+    save(fig, "study_design")
+
+
+def shift_and_blur(profiles, pos):
+    fig, axes = plt.subplots(2, 3, figsize=(6.25, 3.65), sharey="row", height_ratios=[.8, 1.2])
+    unit = pos/np.linalg.norm(pos, axis=1)[:, None]
+    y = np.arange(-40, 41)/25
+    with np.load(BUILD / "errors.npz") as d, np.load(BUILD / "cuts.npz") as cuts:
+        sel = np.where(abs(d["x"]) <= 2.4)[0][::2]
+        x = d["x"][sel]
+        dx, dy = np.diff(x)[0]/2, np.diff(y)[0]/2
+        cases = [("gal", "(a)  无附加误差", INK), ("slope", "(b)  线性误差", ORANGE),
+                 ("quadratic", "(c)  二次误差", BLUE)]
+        for (a, b), (key, name, color) in zip(axes.T, cases):
+            e = np.zeros_like(TIME) if key == "gal" else d[key+"_error"]
+            a.plot(TIME, 1000*e, color=color, lw=1.6)
+            a.set(title=name, ylim=(-50, 50), yticks=(-40, 0, 40), xticks=(-2, 0, 2))
+            lines(a, "相对孔径中心时间 / s", "")
+            z = backproject(profiles, pos+e[:, None]*unit, x, y[:, None])
+            # 二维图中央一行与独立计算的方位切片采用相同网格点。
+            expected = cuts[key] if key == "gal" else d[key]
+            np.testing.assert_allclose(abs(z[len(y)//2]), expected[sel], atol=1e-8)
+            im = b.imshow(db(z, cuts["gal"].max()), cmap=AMPLITUDE, origin="lower", aspect="auto",
+                          extent=(x[0]-dx, x[-1]+dx, y[0]-dy, y[-1]+dy),
+                          vmin=-32, vmax=0, interpolation="nearest")
+            b.plot(0, 1.42, "v", color="white", ms=4)
+            b.set(xlabel="沿航向 / m", xticks=(-2, 0, 2), yticks=(-1, 0, 1))
+    axes[0, 0].set_ylabel("斜距误差 / mm")
+    axes[1, 0].set_ylabel("横向 / m")
+    fig.colorbar(im, ax=axes[1], pad=.02, aspect=16, label="相对幅度 / dB")
+    save(fig, "shift_blur")
+
+
 def alignment(sol):
     pos = tracks(sol, MIDDLE)
     r = np.linalg.norm(pos["gal"], axis=1)
     with np.load(BUILD / "raw.npz") as d:
         raw = d["profiles"]
+    shift_and_blur(raw, pos["gal"])
     bins = R0 + np.arange(raw.shape[1])*DR/4
     delta = np.linspace(-2.5, 2.5, 121)
     aligned = np.array([np.interp(ri+delta, bins, row) for ri, row in zip(r, raw)])
@@ -441,6 +503,7 @@ def airborne_figures():
 
 def draw(solution):
     setup()
+    study_design()
     sensitivity()
     geometry()
     branches()
