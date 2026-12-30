@@ -2,15 +2,14 @@
 import csv
 
 import numpy as np
-from scipy.interpolate import CubicSpline
 from scipy.signal import find_peaks
 
-from experiment import (BUILD, MIDDLE, OUT, PAIR, SWEEPS, boat_case, error_shapes, estimate_speed, measured,
-                        point_case, point_maps, range_stats, scatterers, scene_positions, tracks)
-from gap import BEFORE, CROSS_LENGTHS, calibrate, image_error
+from autofocus import N, cuts, measured_aperture
+from experiment import (BUILD, CENTER, MIDDLE, OUT, PAIR, boat_case, centered, estimate_speed,
+                        interpolants, local_axes, range_stats, scatterers, tracks)
 from gnss import solve
 from prepare import read_radar
-from sar import K, T, TIME, backproject, compress, contrast, entropy, moving_image, oversample, simulate
+from sar import T, TIME, backproject, compress, contrast, entropy, moving_image, oversample, simulate
 
 CENTERS = range(T//2, 120, T)
 
@@ -21,30 +20,6 @@ def table(name, header, rows):
         w.writerow(header.split())
         for row in rows:
             w.writerow([f"{v:.9f}" if isinstance(v, (float, np.floating)) else v for v in row])
-
-
-def navigation(sol):
-    def rms(v):
-        return np.sqrt(np.mean(np.sum(v**2, axis=1)))
-
-    rows = []
-    for key in ("spp", "gps", "gal"):
-        diff = CubicSpline(sol["t"], sol[key])(sol["photo_t"])-sol["photo"]
-        rows.append([key, *diff.mean(axis=0), rms(diff), rms(diff-diff.mean(axis=0))])
-    table("navigation", "method dx_m dy_m dz_m rms_m centered_rms_m", rows)
-    table("track", "gps_s clock_m spp_x spp_y spp_z gps_x gps_y gps_z gal_x gal_y gal_z",
-          np.column_stack([sol[k] for k in ("t", "b", "spp", "gps", "gal")]))
-
-
-def sampling(sol):
-    rows = []
-    for stride in (1, 2, 5, 10):
-        sub = {k: sol[k][::stride] for k in ("t", "gal", "gps", "spp")}
-        for mid in CENTERS:
-            p = tracks(sub, mid)["gps"]
-            _, d, eta = range_stats(p, tracks(sol, mid)["gal"])
-            rows.append([mid, 5/stride, 1000*d.std(), eta])
-    table("sampling", "center_s gnss_hz residual_mm coherence", rows)
 
 
 def mainlobe(x, cut):
@@ -70,36 +45,88 @@ def pair_score(x, cut):
     return error, dip, int(error <= 0.10 and dip >= 3)
 
 
-def points(sol):
-    stats, channels, scores, profiles = [], [], [], []
+def midpoints(sol, paths, axes):
+    # 利用 Galileo 的真实中间历元，比较相对两端连线的位移。
+    t = sol["t"]-sol["t"][0]
+    tm = t[1::2]
+    u = ((tm-t[:-1:2])/(t[2::2]-t[:-1:2]))[:, None]
+    e = sol["gal"]
+    actual = (e[1::2]-e[:-1:2]-u*(e[2::2]-e[:-1:2])) @ axes.T
+    los = CENTER/np.linalg.norm(CENTER)
+    chord = paths["linear"](tm)
+    pred = [(path(tm)-chord) @ los for path in paths.values()]
+    table("midpoint", "time_s gal_mm linear_mm spline_mm velocity_mm",
+          np.column_stack([tm, 1000*(actual @ los), *(1000*y for y in pred)]))
+
+
+def localization(sol):
+    axes = local_axes(sol["gal"])
+    reference = interpolants(sol, axes, "gal")
+    paths = {}
+    for stride in (1, 2, 5):
+        nodes = sol if stride == 1 else solve(stride=stride)
+        assert np.allclose(sol["t"][::stride], nodes["t"], rtol=0, atol=1e-8)
+        paths[5/stride] = interpolants(nodes, axes)
+        if stride == 2:
+            midpoints(sol, paths[2.5], axes)
+            table("positions", "gps_s x_m y_m z_m vx_ms vy_ms vz_ms",
+                  np.column_stack([nodes["t"], nodes["gps"], nodes["gps_v"]]))
+    return paths, reference
+
+
+def pair_experiment(sol):
+    paths, reference = localization(sol)
+    scores, profiles, crossed = [], [], []
+    x = np.arange(-1800, 1801)/100
     for mid in CENTERS:
-        rows, cuts, rc, x, pos, raw = point_case(sol, mid)
-        stats.extend(rows)
-        for gate in ("spp", "gps"):
-            for phase in ("spp", "gps"):
-                cut = cuts[gate] if gate == phase else abs(backproject(rc, pos[gate], x, 0., phase_pos=pos[phase]))
-                channels.append([mid, gate, phase, 20*np.log10(cut.max()/cuts["spp"].max())])
-        pair = oversample(compress(simulate(pos["gal"], PAIR, seed=mid)))
-        for name, path in pos.items():
-            cut = abs(backproject(pair, path, x, 0.))
-            scores.append([mid, name, *pair_score(x, cut)])
-            profiles.append(cut[abs(x) <= 1])
-        if mid == MIDDLE:
-            np.savez(BUILD / "point.npz", **point_maps(rc, pos))
-            np.savez(BUILD / "cuts.npz", x=x, **cuts)
-            np.savez(BUILD / "raw.npz", raw=raw, profiles=rc)
-            errors = error_shapes(rc, pos["gal"], x)
-            np.savez(BUILD / "errors.npz", x=x, **errors)
-            table("shapes", "error peak_db offset_m coherence",
-                  [[k, 20*np.log10(v.max()/cuts["gal"].max()), x[v.argmax()],
-                    abs(np.exp(1j*K*errors[k+"_error"]).mean())]
-                   for k, v in errors.items() if not k.endswith("_error")])
-            table("resolution", "method width_m pslr_db islr_db",
-                  [[k, *mainlobe(x, cuts[k])] for k in ("gps", "gal")])
-    np.savez(BUILD / "pairs.npz", x=x[abs(x) <= 1], profiles=profiles)
-    table("pairs", "center_s method error_m dip_db resolved", scores)
-    table("channels", "center_s gate phase gain_db", channels)
-    table("points", "center_s method residual_mm coherence peak_db offset_m fraction", stats)
+        print(f"双点成像  {mid} s", flush=True)
+        for name in ("spline", "linear", "velocity"):
+            truth = centered(reference[name], mid)
+            rc = oversample(compress(simulate(truth, PAIR, seed=mid)))
+            ideal = abs(backproject(rc, truth, x, 0.))
+            scale = ideal.max()
+            assert pair_score(x, ideal)[-1]
+            for hz in ((1, 2.5, 5) if name == "spline" else (2.5,)):
+                for method, path in paths[hz].items():
+                    pos = centered(path, mid)
+                    _, residual, eta = range_stats(pos, truth)
+                    cut = abs(backproject(rc, pos, x, 0.))
+                    scores.append([mid, name, hz, method, 1000*residual.std(), eta,
+                                   *pair_score(x, cut), 20*np.log10(cut.max()/scale)])
+                    if hz == 2.5 and name == "spline":
+                        profiles.append(cut[abs(x) <= 1.5]/scale)
+            if name != "spline":
+                continue
+            positions = {key: centered(f, mid) for key, f in paths[2.5].items()}
+            for gate, phase in (("linear", "velocity"), ("velocity", "linear")):
+                cut = abs(backproject(rc, positions[gate], x, 0., phase_pos=positions[phase]))
+                crossed.append([mid, gate, phase, *pair_score(x, cut)])
+            if mid == MIDDLE:
+                positions["reference"] = truth
+                xx, y = x[abs(x) <= 1.5], np.arange(-45, 46)/25
+                maps = {k: backproject(rc, pos, xx, y[:, None])/scale for k, pos in positions.items()}
+                np.savez(BUILD/"double.npz", x=xx, y=y, **maps)
+    table("crossed", "center_s gate phase error_m dip_db resolved", crossed)
+    table("targets", "center_s reference hz method residual_mm coherence error_m dip_db resolved delta_db", scores)
+    np.savez(BUILD/"profiles.npz", x=x[abs(x) <= 1.5], profiles=profiles)
+
+
+def radar_experiment():
+    meta, radar = read_radar()
+    ranges, quality, corrections, widths = [], [], [], []
+    for start in range(0, 48000, N):
+        t = start*meta["pri"]
+        print(f"实测回波成像  {t:g}–{t+N*meta['pri']:g} s", flush=True)
+        images, phase, stats, scores = measured_aperture(meta, radar, start)
+        ranges.extend([t, *row] for row in stats)
+        quality.extend([t, *row] for row in scores)
+        widths.extend([t, *row] for row in cuts(images))
+        corrections.extend([t+j*meta["pri"], *row] for j, row in enumerate(phase))
+        np.savez(BUILD/f"image{start//1000}.npz", **images)
+    table("range", "start_s method rms_mm", ranges)
+    table("quality", "start_s region method entropy contrast share_pct peak_db", quality)
+    table("widths", "start_s method radial_m peak_m width_m", widths)
+    table("phase", "time_s single_rad focused_rad", corrections)
 
 
 def boats(sol):
@@ -141,55 +168,6 @@ def cross_motion(sol):
            for key, vx, vy, im in (("along", v, 0., wrong), ("both", 2.73, 0.25, right))])
 
 
-def airborne():
-    meta, radar = read_radar()
-    coeff = calibrate(scene_positions(radar["pos"][:BEFORE]), radar["att"][:BEFORE], meta["pri"])
-    table("calibration", "radial tangent height", coeff)
-    windows, pose, trials, channels = [], [], [], []
-    # 每个孔径保留一个插值边界节点，余下的不足 4 s，不补零。
-    starts = range(0, len(radar["counts"])-SWEEPS, SWEEPS)
-    for i, start in enumerate(starts, 1):
-        print(f"实测回波成像  {i}/{len(starts)}", flush=True)
-        x, y, images, stats, gaps, examples = measured(meta, radar, start, coeff)
-        if start == BEFORE:
-            np.savez(BUILD / "gap.npz", x=x, y=y, full=images["full"], **examples)
-        span = slice(start, start+SWEEPS)
-        t = start*meta["pri"]
-        yaw = np.unwrap(radar["att"][span, 2].astype(float))
-        trials.extend([t, *row] for row in gaps)
-        if examples:
-            for width in CROSS_LENGTHS:
-                for key in ("spline", "gate", "phase", "assisted"):
-                    scores = image_error(examples[key+str(width)], images["full"])
-                    channels.append([t, width, key, *scores])
-        pose.extend([t, np.degrees(np.ptp(yaw)), *row] for row in stats)
-        baseline = abs(images["line"]).max()
-        rows = [[key, 20*np.log10(abs(im).max()/baseline), entropy(im), contrast(im)]
-                for key, im in images.items()]
-        windows.extend([t, *row] for row in rows)
-        if start == 0:
-            np.savez(BUILD / "airborne.npz", x=x, y=y, **images)
-            table("nodes", "method residual_mm coherence", stats)
-            table("airborne", "method gain_db entropy contrast", rows)
-            regions(x, y, images)
-    table("gaps", "start_s gap_ms method position_mm range_mm edge_mps image_pct correlation peak_db", trials)
-    table("gap_channels", "start_s gap_ms method image_pct correlation peak_db", channels)
-    table("radar_windows", "start_s method gain_db entropy contrast", windows)
-    table("pose", "start_s yaw_span_deg method residual_mm coherence", pose)
-
-
-def regions(x, y, images):
-    rows = []
-    for side_y, iy in (("-", y < 0), ("+", y >= 0)):
-        for side_x, ix in (("-", x < 0), ("+", x >= 0)):
-            patch = np.ix_(iy, ix)
-            a, b = images["line"][patch], images["full"][patch]
-            rows.append([side_x, side_y, a.size, 20*np.log10(abs(b).max()/abs(a).max()),
-                         entropy(a), entropy(b), contrast(a), contrast(b)])
-    assert sum(row[2] for row in rows) == x.size*y.size
-    table("regions", "x y pixels gain_db H_line H_full C_line C_full", rows)
-
-
 if __name__ == "__main__":
     from argparse import ArgumentParser
     from figures import boat_figures, draw, setup
@@ -207,8 +185,6 @@ if __name__ == "__main__":
         boats(s)
         boat_figures()
     else:
-        navigation(s)
-        sampling(s)
-        points(s)
-        airborne()
+        pair_experiment(s)
+        radar_experiment()
         draw(s)

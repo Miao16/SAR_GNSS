@@ -1,4 +1,4 @@
-"""PPPH-UAV 样本的双频 GPS 伪距单点定位与 GPS/Galileo 历元间相位差分。"""
+"""无人机双频伪距定位、历元间载波相位差分和多普勒测速。"""
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +11,7 @@ L2 = 1227.60e6
 
 
 def read_obs(path, ids):
-    """RINEX 3.04 单日连续弧，观测列为 C1、L1 和 GPS C2。"""
+    """RINEX 3.04 单日连续弧，观测列为 C1、L1、GPS C2 和 D1。"""
     columns = {s: j for j, s in enumerate(ids)}
     times, obs, header = [], [], {}
     with open(path, encoding="ascii") as f:
@@ -23,7 +23,8 @@ def read_obs(path, ids):
                 xyz = np.array(line[:60].split(), float)
             if label == "END OF HEADER":
                 break
-        if header.get("G", [])[:5] != "C1C L1C D1C S1C C2X".split() or header.get("E", [])[:2] != ["C1X", "L1X"]:
+        if (header.get("G", [])[:5] != "C1C L1C D1C S1C C2X".split()
+                or header.get("E", [])[:3] != ["C1X", "L1X", "D1X"]):
             raise ValueError("需要本样本的 GPS / Galileo 观测列")
         for line in f:
             fields = line.split()
@@ -31,15 +32,16 @@ def read_obs(path, ids):
                 raise ValueError("观测日或历元标志与 CODE 产品不符")
             h, m, s = map(float, fields[4:7])
             times.append(3600*h + 60*m + s)
-            row = np.full((len(ids), 3), np.nan)
+            row = np.full((len(ids), 4), np.nan)
             for _ in range(int(fields[8])):
                 r = f.readline()
-                if r[:3] not in columns or len(r) < 34 or r[33] not in " 0":
+                if r[:3] not in columns or len(r) < 49 or r[33] not in " 0":
                     raise ValueError("卫星编号、载波或失锁标志异常")
-                row[columns[r[:3]]] = float(r[3:17]), float(r[19:33]), float(r[67:81].strip() or "nan")
+                row[columns[r[:3]]] = (float(r[3:17]), float(r[19:33]), float(r[67:81].strip() or "nan"),
+                                       float(r[35:49].strip() or "nan"))
             obs.append(row)
     obs = np.asarray(obs)
-    if len(times) < 2 or not np.allclose(np.diff(times), 0.2) or not np.isfinite(obs[:, :, :2]).all():
+    if len(times) < 2 or not np.allclose(np.diff(times), 0.2) or not np.isfinite(obs[:, :, [0, 1, 3]]).all():
         raise ValueError("样本必须是完整的 5 Hz 连续弧")
     return np.array(times), xyz, obs
 
@@ -101,12 +103,31 @@ def photo_positions(path):
     return t, np.column_stack((r*np.cos(lon), r*np.sin(lon), (n*(1-e2)+h)*np.sin(lat)))
 
 
-def solve(data=DATA):
+def velocity(t, pos, sat, doppler, corr, weight):
+    """D1 的单位为 Hz。星位已转到接收时刻地固系，第四个未知量为钟漂。"""
+    e = pos[:, None, :]-sat
+    e /= np.linalg.norm(e, axis=2, keepdims=True)
+    vs = np.gradient(sat, t, axis=0, edge_order=2)
+    rate = -C/L1*doppler+np.gradient(corr, t, axis=0, edge_order=2)+(e*vs).sum(axis=2)
+    v = []
+    for los, y, w in zip(e, rate, weight):
+        a = np.column_stack((los, np.ones(len(y))))
+        sol, _, rank, _ = np.linalg.lstsq(w[:, None]*a, w*y, rcond=None)
+        if rank < 4:
+            raise ValueError("卫星几何不足以估计速度和钟漂")
+        v.append(sol[:3])
+    return np.asarray(v)
+
+
+def solve(data=DATA, stride=1):
     with np.load(data / "code.npz") as z:
         product = dict(z)
     ids, bias = product["ids"], product["osb"]
     rx, approx, obs = read_obs(data / "flight.obs", ids)
-    p1, l1, p2 = obs.transpose(2, 0, 1)
+    if stride not in (1, 2, 5):
+        raise ValueError("仅比较 5、2.5 和 1 Hz")
+    rx = rx[::stride]
+    p1, l1, p2, d1 = obs[::stride].transpose(2, 0, 1)
     sat, cb = satellite_states(rx, p1, product, approx)
     d = sat - approx
     sin_el = (d @ (approx/np.linalg.norm(approx)))/np.linalg.norm(d, axis=2)
@@ -128,6 +149,9 @@ def solve(data=DATA):
     start = photo[0] + (t[0]-photo_t[0])*(photo[1]-photo[0])/(photo_t[1]-photo_t[0])
     gal_pos, er = tdcp(sat[:, gal], phase[:, gal], sin_el[:, gal], start)
     gal_pos += photo[0]-CubicSpline(t, gal_pos)(photo_t[0])
+    vg = velocity(t, gps_pos, sat[:, gps], d1[:, gps], corr[:, gps], sin_el[:, gps])
+    ve = velocity(t, gal_pos, sat[:, gal], d1[:, gal], corr[:, gal], sin_el[:, gal])
     return dict(t=t, spp=spp, gps=gps_pos, gal=gal_pos, photo_t=photo_t, photo=photo,
+                gps_v=vg, gal_v=ve,
                 spp_rms=np.array(rms), gps_rms=gr, gal_rms=er, b=np.array(b),
                 gps_ids=ids[gps], gal_ids=ids[gal])

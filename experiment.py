@@ -2,7 +2,7 @@
 from pathlib import Path
 
 import numpy as np
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicHermiteSpline, CubicSpline, interp1d
 from scipy.signal import savgol_filter
 
 from gap import BEFORE, gap_trials
@@ -18,15 +18,37 @@ PAIR = ((-0.25, 0., 1.), (0.25, 0., 1.))
 METHODS = ["line", "spp", "smooth", "gps", "gal"]
 
 
-def tracks(solution, middle):
-    t = solution["t"] - solution["t"][0]
-    ref = solution["gal"]
+def local_axes(ref):
     up = ref.mean(axis=0)*[1., 1., 1/(1-6.69437999014e-3)]
     up /= np.linalg.norm(up)
     along = ref[-1]-ref[0]
     along -= up*(up @ along)
     along /= np.linalg.norm(along)
-    axes = np.array([along, np.cross(up, along), up])
+    return np.array([along, np.cross(up, along), up])
+
+
+def interpolants(solution, axes, key="gps"):
+    t = solution["t"]-solution["t"][0]
+    p = (solution[key]-solution[key].mean(axis=0)) @ axes.T
+    v = solution[key+"_v"] @ axes.T
+    return {"linear": interp1d(t, p, axis=0), "spline": CubicSpline(t, p),
+            "velocity": CubicHermiteSpline(t, p, v)}
+
+
+def centered(path, middle):
+    p = path(TIME+middle)
+    return p-p.mean(axis=0)+CENTER
+
+
+def chord_departure(t, pos, velocity):
+    """由两端测速预测区间中点偏离连线的视线分量，单位为米。"""
+    los = (CENTER/np.linalg.norm(CENTER)) @ local_axes(pos)
+    return -np.diff(t)*np.diff(velocity @ los)/8
+
+
+def tracks(solution, middle):
+    t = solution["t"] - solution["t"][0]
+    axes = local_axes(solution["gal"])
     paths = {}
     for name in METHODS[1:]:
         xyz = savgol_filter(solution["spp"], 11, 2, axis=0) if name == "smooth" else solution[name]

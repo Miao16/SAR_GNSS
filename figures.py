@@ -5,23 +5,22 @@ import matplotlib.pyplot as plt
 from matplotlib import font_manager
 from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
-from scipy.interpolate import CubicSpline
+from matplotlib.patches import Rectangle
 
-from experiment import (BUILD, MIDDLE, METHODS, OUT, SWEEPS, range_stats, scatterers, scene_positions,
-                        survey_tracks, tracks, two_points)
-from gap import BEFORE, CROSS_LENGTHS, SIDE, fill_gap
+from autofocus import GRID
+from experiment import (BUILD, CENTER, MIDDLE, OUT, centered, chord_departure, interpolants, local_axes,
+                        range_stats, scatterers, two_points)
 from gnss import solve
 from prepare import read_radar
-from sar import BW, C, DR, K, R0, TIME, backproject, pulse_terms
+from sar import BW, C, K, TIME
 
 FIG = Path(__file__).resolve().parent / "report/figures"
 INK, ORANGE, SKY, GREEN = "#000000", "#E69F00", "#56B4E9", "#009E73"
 YELLOW, BLUE, RED, PURPLE = "#F0E442", "#0072B2", "#D55E00", "#CC79A7"
 AMPLITUDE = LinearSegmentedColormap.from_list(
     "amplitude", [(0, INK), (.44, BLUE), (.76, SKY), (1, YELLOW)])
-LABEL = dict(zip(METHODS, ("直线", "伪距", "平滑伪距", "载波辅助", "参考轨迹")))
-COLOR = dict(zip(METHODS, (PURPLE, ORANGE, GREEN, BLUE, INK)))
-STYLE = dict(zip(METHODS, ("-.", "--", (0, (4, 1, 1, 1, 1, 1)), "-", ":")))
+CURVES = (("linear", "直线插值", ORANGE, "--"), ("spline", "三次样条", GREEN, "-."),
+          ("velocity", "速度约束", BLUE, "-"))
 
 
 def setup():
@@ -135,137 +134,6 @@ def geometry():
     save(fig, "geometry")
 
 
-def branches():
-    fig, ax = plt.subplots(figsize=(6.25, 2.7))
-    ax.set(xlim=(0, 17), ylim=(0, 7.15), aspect="equal")
-    ax.axis("off")
-    ax.text(1.8, 6.68, "同一像素的预测斜距", ha="center")
-    ax.text(7, 6.68, "单次观测的两项计算", ha="center")
-    ax.text(13.35, 6.68, "反投影", ha="center")
-    ax.plot([0, 17], [6.22]*2, lw=.6, color=INK, alpha=.4)
-    for y, name, symbol, color in [(4.86, "基准轨迹 A", "A", ORANGE),
-                                   (1.60, "替代轨迹 B", "B", BLUE)]:
-        ax.text(1.8, y+.17, name, ha="center")
-        ax.text(1.8, y-.55, f"$R_{symbol}$", ha="center", fontsize=12)
-        ax.annotate("", (4.65, y), (3.12, y), arrowprops=dict(arrowstyle="->", color=color, lw=1.5))
-        ax.plot([9.4, 11, 11], [y, y, 3.23+np.sign(y-3.23)*.42], c=color)
-    r = np.linspace(-1.8, 1.8, 301)
-    ax.plot(7+r, 4.23+1.52*abs(np.sinc(r)), c=INK, lw=1)
-    ax.vlines(7.25, 4.23, 4.23+1.52*np.sinc(.25), color=ORANGE, ls="--")
-    ax.scatter(7.25, 4.23+1.52*np.sinc(.25), s=22, c=ORANGE, zorder=3)
-    ax.text(7, 3.63, "选取复回波样本", ha="center")
-    ax.add_patch(plt.Circle((7, 1.76), .87, fill=False, color=INK, alpha=.32, lw=.8))
-    for u, v, c in [(.87, 0, INK), (.26, .83, BLUE)]:
-        ax.arrow(7, 1.76, u, v, width=.024, head_width=.17, length_includes_head=True, color=c)
-    ax.text(7, .14, "计算相位校正因子", ha="center")
-    ax.add_patch(plt.Circle((11, 3.23), .42, fill=False, color=INK, lw=1))
-    ax.text(11, 3.23, "×", ha="center", va="center", fontsize=14)
-    ax.annotate("", (16.8, 3.23), (11.45, 3.23), arrowprops=dict(arrowstyle="->", lw=1.1))
-    ax.text(14.1, 3.6, "跨脉冲相干叠加", ha="center")
-    ax.text(14.1, 2.45, "像素复幅度", ha="center")
-    save(fig, "branches")
-
-
-def study_design():
-    fig, axes = plt.subplots(1, 2, figsize=(6.25, 3.9))
-    lanes = [
-        ("实测回波与航迹重建", "同航次位置、姿态及雷达回波", "前段标定系数\n后段遮蔽位置",
-         "实测差频信号\n复距离像", "比较重建与完整航迹的成像结果", "斜距误差与幅度图误差", BLUE),
-        ("实测 GNSS 驱动的点目标仿真", "另一航次 GNSS 观测（5 Hz）", "GPS 伪距定位\n载波辅助定位",
-         "Galileo 参考航迹\n点目标仿真回波", "比较已知位置处的地物响应", "峰值、峰位与双点分辨", GREEN)]
-    for ax, (title, source, paths, echo, scope, metrics, color) in zip(axes, lanes):
-        ax.set(xlim=(0, 10), ylim=(0, 13))
-        ax.axis("off")
-
-        def block(x, y, width, height, label, edge):
-            ax.add_patch(plt.Rectangle((x-width/2, y-height/2), width, height,
-                                       fc="white", ec=edge, lw=.85))
-            ax.text(x, y, label, ha="center", va="center", linespacing=1.45, fontsize=9.5)
-
-        ax.text(5, 12.5, title, ha="center", color=color, fontsize=11)
-        block(5, 11, 9.6, 1.2, source, color)
-        for x, label in [(2.45, paths), (7.55, echo)]:
-            block(x, 8.35, 4.5, 2, label, color)
-            for start, end in [(10.4, 9.35), (7.35, 6.3)]:
-                ax.annotate("", (x, end), (x, start), arrowprops={"arrowstyle": "->", "lw": .9})
-        block(5, 4.84, 9.6, 2.92, "", INK)
-        ax.text(5, 5.65, "反投影成像与运动补偿", ha="center", va="center")
-        for x, name, c in [(2.7, "距离取样", ORANGE), (7.3, "相位校正", BLUE)]:
-            block(x, 4.33, 4.1, 1.18, name, c)
-        ax.annotate("", (5, 2.32), (5, 3.38), arrowprops={"arrowstyle": "->", "lw": .9})
-        block(5, 1.25, 9.6, 2.14, scope+"\n"+metrics, color)
-    save(fig, "study_design")
-
-
-def shift_and_blur(profiles, pos):
-    fig, axes = plt.subplots(2, 3, figsize=(6.25, 3.65), sharey="row", height_ratios=[.8, 1.2])
-    unit = pos/np.linalg.norm(pos, axis=1)[:, None]
-    y = np.arange(-40, 41)/25
-    with np.load(BUILD / "errors.npz") as d, np.load(BUILD / "cuts.npz") as cuts:
-        sel = np.where(abs(d["x"]) <= 2.4)[0][::2]
-        x = d["x"][sel]
-        dx, dy = np.diff(x)[0]/2, np.diff(y)[0]/2
-        cases = [("gal", "(a)  无附加误差", INK), ("slope", "(b)  线性误差", ORANGE),
-                 ("quadratic", "(c)  二次误差", BLUE)]
-        for (a, b), (key, name, color) in zip(axes.T, cases):
-            e = np.zeros_like(TIME) if key == "gal" else d[key+"_error"]
-            a.plot(TIME, 1000*e, color=color, lw=1.6)
-            a.set(title=name, ylim=(-50, 50), yticks=(-40, 0, 40), xticks=(-2, 0, 2))
-            lines(a, "相对孔径中心时间 / s", "")
-            z = backproject(profiles, pos+e[:, None]*unit, x, y[:, None])
-            # 二维图中央一行与独立计算的方位切片采用相同网格点。
-            expected = cuts[key] if key == "gal" else d[key]
-            np.testing.assert_allclose(abs(z[len(y)//2]), expected[sel], atol=1e-8)
-            im = b.imshow(db(z, cuts["gal"].max()), cmap=AMPLITUDE, origin="lower", aspect="auto",
-                          extent=(x[0]-dx, x[-1]+dx, y[0]-dy, y[-1]+dy),
-                          vmin=-32, vmax=0, interpolation="nearest")
-            b.plot(0, 1.42, "v", color="white", ms=4)
-            b.set(xlabel="沿航向 / m", xticks=(-2, 0, 2), yticks=(-1, 0, 1))
-    axes[0, 0].set_ylabel("斜距误差 / mm")
-    axes[1, 0].set_ylabel("横向 / m")
-    fig.colorbar(im, ax=axes[1], pad=.02, aspect=16, label="相对幅度 / dB")
-    save(fig, "shift_blur")
-
-
-def alignment(sol):
-    pos = tracks(sol, MIDDLE)
-    r = np.linalg.norm(pos["gal"], axis=1)
-    with np.load(BUILD / "raw.npz") as d:
-        raw = d["profiles"]
-    shift_and_blur(raw, pos["gal"])
-    bins = R0 + np.arange(raw.shape[1])*DR/4
-    delta = np.linspace(-2.5, 2.5, 121)
-    aligned = np.array([np.interp(ri+delta, bins, row) for ri, row in zip(r, raw)])
-    fig, (a, b) = plt.subplots(1, 2, figsize=(6.22, 2.75), sharey=True)
-    peak = abs(raw).max()
-    keep = (bins >= 501) & (bins <= 506)
-    for ax, data, x in [(a, raw[:, keep], bins[keep]), (b, aligned, delta)]:
-        dx = (x[1]-x[0])/2
-        m = ax.imshow(db(data, peak), extent=(x[0]-dx, x[-1]+dx, -2, 2), aspect="auto",
-                      origin="lower", vmin=-28, vmax=0, cmap=AMPLITUDE, interpolation="nearest")
-    a.plot(r, TIME, "--", color=INK, lw=1.1)
-    a.set(xlabel="斜距 / m", ylabel="慢时间 / s", title="(a)  距离压缩后")
-    b.set(xlabel="相对预测斜距 / m", title="(b)  按参考轨迹对齐后")
-    fig.colorbar(m, ax=[a, b], pad=.02, label="相对幅度 / dB")
-    save(fig, "alignment")
-
-    fig, axs = plt.subplots(1, 3, figsize=(6.22, 2.28))
-    for ax, key, title in zip(axs, ("spp", "gps", "gal"), ("(a)  伪距", "(b)  载波辅助", "(c)  参考轨迹")):
-        z = np.array(list(pulse_terms(raw, pos[key], 0., 0., R0, DR/4, K)))
-        z = z/abs(z)
-        mean = z.mean()
-        ax.add_patch(plt.Circle((0, 0), 1, fill=False, ec=INK, alpha=.28, lw=.9))
-        ax.axhline(0, color=INK, alpha=.28, lw=.6)
-        ax.axvline(0, color=INK, alpha=.28, lw=.6)
-        ax.scatter(z.real, z.imag, c=BLUE, s=4, alpha=.32, edgecolors="none")
-        ax.plot([0, mean.real], [0, mean.imag], "-", lw=1.8, color=ORANGE)
-        ax.plot(mean.real, mean.imag, "o", color=ORANGE, ms=4)
-        ax.set(xlim=(-1.15, 1.15), ylim=(-1.5, 1.15), aspect="equal", title=title)
-        ax.text(0, -1.39, f"平均向量长度  {abs(mean):.3f}", ha="center")
-        ax.axis("off")
-    save(fig, "phasors")
-
-
 def aperture():
     r, profile, x, short, full = two_points()
     fig, (a, b) = plt.subplots(1, 2, figsize=(6.22, 2.65))
@@ -280,278 +148,6 @@ def aperture():
     b.legend(loc="upper right")
     lines(b, "沿航向 / m", "归一化幅度 / dB")
     save(fig, "aperture")
-
-
-def navigation(sol):
-    t = sol["t"]-sol["t"][0]
-    speed = np.linalg.norm(np.diff(sol["gal"], axis=0), axis=1)/np.diff(t)
-    fig, (a, b) = plt.subplots(2, 1, sharex=True, figsize=(6.25, 3.55))
-    a.plot(t[1:], speed, color=BLUE)
-    b.plot(t, sol["b"]/C*1000, color=PURPLE)
-    for ax in (a, b):
-        ax.axvspan(60, 64, alpha=.45, color=YELLOW)
-    lines(a, "", "三维速率 / (m/s)")
-    lines(b, "航段时间 / s", "接收机钟差 / ms")
-    a.annotate("第 16 个孔径", (62, 19), (38, 19.05), arrowprops={"arrowstyle": "->", "lw": .7})
-    save(fig, "flight")
-
-    fig, (a, b) = plt.subplots(2, 1, figsize=(6.25, 3.75), sharex=True)
-    for method in ("spp", "gps", "gal"):
-        d = CubicSpline(t, sol[method])(sol["photo_t"]-sol["t"][0])-sol["photo"]
-        for axis, r in ((a, d), (b, d-d.mean(0))):
-            axis.plot(sol["photo_t"]-sol["t"][0], np.linalg.norm(r, axis=1), ls=STYLE[method],
-                      color=COLOR[method], label=LABEL[method], marker=".", ms=3)
-    a.legend(ncols=3, loc="upper center", bbox_to_anchor=(.5, 1.24))
-    lines(a, "", "坐标差模长 / m")
-    lines(b, "航段时间 / s", "去平移后 / m")
-    save(fig, "photo")
-
-    paths = tracks(sol, MIDDLE)
-    fig, (a, b) = plt.subplots(2, 1, figsize=(6.25, 3.7), sharex=True)
-    for key in METHODS[:-1]:
-        _, r, _ = range_stats(paths[key], paths["gal"])
-        axis = b if key == "gps" else a
-        axis.plot(TIME, 1000*r, ls=STYLE[key], c=COLOR[key], label=LABEL[key])
-    a.legend(ncols=3, loc="upper center", bbox_to_anchor=(.5, 1.22))
-    b.legend(loc="upper right")
-    lines(a, "", "斜距残差 / mm")
-    lines(b, "孔径中心相对时间 / s", "斜距残差 / mm")
-    save(fig, "residuals")
-
-    fig, (a, b) = plt.subplots(1, 2, figsize=(6.25, 2.65))
-    g = paths["gal"]
-    dt = t-MIDDLE
-    nodes = CubicSpline(TIME, g)(dt[abs(dt) <= TIME.max()])
-    for axis, j, label in ((a, 1, "横向偏离 / m"), (b, 2, "相对高程 / m")):
-        axis.plot(g[:, 0], g[:, j]-g[:, j].mean(), c=INK, label="参考轨迹")
-        axis.plot(nodes[:, 0], nodes[:, j]-g[:, j].mean(), "o", ms=3, mfc="white", mec=BLUE, label="5 Hz 节点")
-        axis.plot(paths["line"][:, 0], paths["line"][:, j]-g[:, j].mean(), c=PURPLE, ls="-.", label="匀速直线")
-        lines(axis, "沿航向 / m", label)
-    a.legend(ncols=3, loc="lower center", bbox_to_anchor=(1.08, 1.01))
-    save(fig, "path")
-
-
-def point_figures():
-    maps = np.load(BUILD / "point.npz")
-    keys = ["line", "spp", "smooth", "gps"]
-    save(panels(maps, keys, [LABEL[k] for k in keys], (2, 2), (6.25, 3.85),
-                abs(maps["gal"]).max(), -40), "point")
-    d = np.load(BUILD / "cuts.npz")
-    fig, (a, b) = plt.subplots(2, 1, figsize=(6.25, 4.2))
-    for key in ("spp", "smooth", "gps", "gal"):
-        ax = a if key in ("spp", "smooth") else b
-        ax.plot(d["x"], db(d[key], d["gal"].max()), color=COLOR[key],
-                ls=STYLE[key], label=LABEL[key], lw=1.1)
-    for ax, lim in ((a, 10), (b, 1)):
-        lines(ax, "沿航向 / m", "相对幅度 / dB")
-        ax.set(xlim=(-lim, lim), ylim=(-40, 2))
-        ax.legend(ncols=2, loc="upper right")
-    save(fig, "cuts")
-
-    peak = d["gal"].max()
-    d = np.load(BUILD / "errors.npz")
-    fig, (a, b) = plt.subplots(2, 1, figsize=(6.25, 4.4))
-    for key, name, color, ls in zip(["constant", "slope", "quadratic", "wave"],
-                                    ["常量", "线性", "二次", "正弦"],
-                                    [INK, ORANGE, BLUE, GREEN], ["-", "--", "-.", ":"]):
-        a.plot(TIME, d[key+"_error"]*1000, label=name, color=color, ls=ls)
-        b.plot(d["x"], db(d[key], peak), color=color, ls=ls, lw=1.1)
-    a.legend(ncols=4, loc="upper center", bbox_to_anchor=(.5, 1.26))
-    lines(a, "慢时间 / s", "斜距误差 / mm")
-    lines(b, "沿航向 / m", "相对幅度 / dB")
-    b.set(xlim=(-6, 6), ylim=(-32, 1))
-    save(fig, "shapes")
-
-
-def statistics():
-    with np.load(BUILD / "pairs.npz") as d:
-        x, profiles = d["x"], d["profiles"]
-    rows = np.genfromtxt(OUT / "pairs.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
-    t = rows["center_s"][rows["method"] == "gal"]
-    ref = profiles[rows["method"] == "gal"].max(axis=1, keepdims=True)
-    dx, dt = np.diff(x)[0]/2, np.diff(t)[0]/2
-    fig, axs = plt.subplots(1, 3, figsize=(6.25, 3.35), sharey=True)
-    for ax, key in zip(axs, ("spp", "gps", "gal")):
-        im = ax.imshow(db(profiles[rows["method"] == key], ref), aspect="auto", origin="lower",
-                       extent=(x[0]-dx, x[-1]+dx, t[0]-dt, t[-1]+dt),
-                       vmin=-32, vmax=0, cmap=AMPLITUDE, interpolation="nearest")
-        ax.set(title=LABEL[key], xlabel="沿航向 / m")
-    axs[0].set_ylabel("孔径中心时刻 / s")
-    fig.colorbar(im, ax=axs, pad=.02, label="相对幅度 / dB")
-    save(fig, "pairs")
-
-    d = np.genfromtxt(OUT / "points.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
-    fig, (a, b) = plt.subplots(2, 1, figsize=(6.25, 4.25), sharex=True)
-    for key in METHODS[:-1]:
-        row = d[d["method"] == key]
-        for axis, col in [(a, "residual_mm"), (b, "peak_db")]:
-            axis.plot(row["center_s"], row[col], color=COLOR[key], ls=STYLE[key],
-                      label=LABEL[key], marker=".", ms=4, lw=1.1)
-    a.set_yscale("log")
-    a.legend(ncols=4, loc="upper center", bbox_to_anchor=(.5, 1.23))
-    lines(a, "", "残差 RMS / mm")
-    lines(b, "孔径中心时刻 / s", "相对峰值 / dB")
-    save(fig, "windows")
-
-    fig, (a, b) = plt.subplots(1, 2, figsize=(6.25, 3.1))
-    for axis, keys, lim in [(a, METHODS[:3], (-43, 0)), (b, ["gps"], (-1.7, 0))]:
-        axis.plot(lim, lim, "--", color=INK, lw=1)
-        for key, marker in zip(keys, ("o", "x", "+")):
-            r = d[d["method"] == key]
-            axis.scatter(20*np.log10(r["coherence"]), r["peak_db"], color=COLOR[key],
-                         label=LABEL[key], s=14, marker=marker, lw=.9)
-        lines(axis, "相干系数换算值 / dB", "切片峰值 / dB")
-        axis.set(xlim=lim, ylim=lim, aspect="equal")
-        axis.legend(loc="lower right", fontsize=8)
-    save(fig, "coherence")
-
-    s = np.loadtxt(OUT / "sampling.csv", skiprows=1, delimiter=",")
-    fig, (a, b) = plt.subplots(1, 2, figsize=(6.25, 2.8))
-    for axis, col, name in ((a, 2, "残差 RMS / mm"), (b, 3, "相干系数")):
-        groups = [s[s[:, 1] == r, col] for r in (.5, 1, 2.5, 5)]
-        axis.boxplot(groups, tick_labels=["0.5", "1", "2.5", "5"], widths=.5,
-                     medianprops={"color": RED, "linewidth": 2},
-                     boxprops={"color": BLUE}, flierprops={"markersize": 3})
-        lines(axis, "轨迹采样率 / Hz", name)
-    a.set_yscale("log")
-    save(fig, "sampling")
-
-
-def compensation():
-    sim = np.genfromtxt(OUT / "channels.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
-    real = np.genfromtxt(OUT / "radar_windows.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
-    fig, (a, b) = plt.subplots(1, 2, figsize=(6.25, 3.15))
-    cases = [("gps", "spp", "gate", "仅距离门", ORANGE, "s", "--"),
-             ("spp", "gps", "phase", "仅相位", BLUE, "o", "-"),
-             ("gps", "gps", "full", "同时更新", INK, "^", ":")]
-    for gate, phase, key, label, color, marker, style in cases:
-        r = sim[(sim["gate"] == gate) & (sim["phase"] == phase)]
-        d = real[real["method"] == key]
-        for ax, x, y in [(a, r["center_s"], r["gain_db"]), (b, d["start_s"]+2, d["gain_db"])]:
-            ax.plot(x, y, ls=style, c=color, marker=marker, ms=3.5, lw=1, mfc="white", label=label)
-    a.set_title("(a)  点目标仿真（以伪距为基准）")
-    b.set_title("(b)  实测回波（以直线为基准）")
-    b.set_xticks([2, 10, 18, 26, 34, 42, 46])
-    for ax in (a, b):
-        lines(ax, "孔径中心时刻 / s", "相对峰值增益 / dB")
-        ax.axhline(0, c=INK, lw=.7, zorder=1)
-    fig.legend(*a.get_legend_handles_labels(), ncols=3, loc="outside upper center")
-    save(fig, "compensation")
-
-
-def position_record(d, dt):
-    t = (d["counts"]-d["counts"][0])*dt
-    pos = d["pos"].astype(float)-d["pos"][0]
-    fig, (a, b, c) = plt.subplots(3, 1, figsize=(6.25, 4.6), sharex=True)
-    a.plot(t, pos[:, 1], c=INK)
-    b.plot(t, pos[:, 0], label="第一水平轴", c=BLUE)
-    b.plot(t, pos[:, 2], label="高程", c=RED, ls="--")
-    b.legend(ncols=2, loc="upper left")
-    c.plot(t, np.degrees(np.unwrap(d["att"][:, 2].astype(float))), color=GREEN)
-    for ax, label in zip((a, b, c), ("第二水平轴 / m", "位移 / m", "天线航向 / (°)")):
-        lines(ax, "", label)
-        ax.axvspan(0, BEFORE*dt, fc=SKY, alpha=.14)
-        ax.axvspan(48, t[-1], fc=INK, alpha=.09)
-        ax.set_xticks(np.arange(0, 49, 4))
-        ax.set_xlim(0, 51.2)
-    a.text(8, -205, "标定段", color=BLUE, ha="center")
-    a.text(32, -45, "检验段", ha="center")
-    c.set_xlabel("相对时间 / s")
-    save(fig, "pos_record")
-
-
-GAP_STYLES = [("linear", "直线插值", PURPLE, "-.", "D"), ("spline", "三次样条", ORANGE, "--", "s"),
-              ("hermite", "双端速度约束", GREEN, ":", "^"), ("assisted", "姿态辅助", BLUE, "-", "o")]
-
-
-def gap_paths(d, dt):
-    p = scene_positions(d["pos"])[BEFORE:BEFORE+SWEEPS]
-    att = d["att"][BEFORE:BEFORE+SWEEPS]
-    coeff = np.loadtxt(OUT / "calibration.csv", skiprows=1, delimiter=",")
-    t = (np.arange(SWEEPS)+BEFORE)*dt
-    r = np.linalg.norm(p, axis=1)
-    fig, (a, b) = plt.subplots(2, 1, figsize=(6.22, 4), sharex=True)
-    errors, axes = plt.subplots(2, 1, figsize=(6.22, 4.05))
-    for i, width in enumerate(CROSS_LENGTHS):
-        lo, hi = (SWEEPS-width)//2, (SWEEPS+width)//2
-        masked = p.copy()
-        masked[lo+1:hi] = np.nan
-        estimates = fill_gap(masked, att, lo, hi, dt, coeff)
-        z = slice(lo, hi+1)
-        ax = axes[i]
-        ax.axhline(0, color=INK, lw=.8)
-        for key, label, color, style, _ in GAP_STYLES:
-            dr = np.linalg.norm(estimates[key], axis=1)-r[lo+1:hi]
-            ax.plot(t[z], np.r_[0, dr, 0]*1000, color=color, ls=style, label=label)
-        ax.set_title(f"({chr(97+i)})  位置缺口 {width*dt:.0f} s")
-        lines(ax, "相对时间 / s", "斜距误差 / mm")
-        if i == 0:
-            u = (np.arange(len(p))-lo)/(hi-lo)
-            chord = np.linalg.norm(p[lo]+u[:, None]*(p[hi]-p[lo]), axis=1)
-            view = slice(lo-150, hi+151)
-            a.plot(t[view], (np.linalg.norm(masked[view], axis=1)-chord[view])*1000,
-                   color=INK, label="段外位置")
-            a.plot(t[z], (r[z]-chord[z])*1000, color=RED, ls="--", label="留出位置")
-            for key, label, color, style, _ in GAP_STYLES[2:]:
-                y = np.linalg.norm(estimates[key], axis=1)-chord[lo+1:hi]
-                a.plot(t[z], np.r_[0, y, 0]*1000, c=color, ls=style, label=label)
-            a.scatter(t[[lo, hi]], [0, 0], s=30, fc="white", ec=INK, zorder=5)
-            a.legend(ncols=4, loc="lower center", bbox_to_anchor=(.5, 1))
-            delta = estimates["assisted"]-estimates["hermite"]
-            for j, (name, color, ls) in enumerate([("径向", BLUE, "-"), ("切向", RED, "--"),
-                                                   ("高程", GREEN, "-.")]):
-                b.plot(t[z], np.r_[0, delta[:, j], 0]*1000, c=color, ls=ls, label=name)
-            b.legend(ncols=3, loc="lower center", bbox_to_anchor=(.5, 1))
-            for panel in (a, b):
-                for edge in (lo, hi):
-                    panel.axvline(t[edge], color=INK, lw=.7, ls="--")
-                panel.axvspan(t[lo-SIDE], t[lo], fc=SKY, alpha=.22)
-                panel.axvspan(t[hi], t[hi+SIDE], fc=SKY, alpha=.22)
-                panel.set_xlim(t[lo-150], t[hi+150])
-            lines(a, "", "相对直线斜距差 / mm")
-            lines(b, "相对时间 / s", "姿态修正量 / mm")
-    errors.legend(*axes[0].get_legend_handles_labels(), ncols=4, loc="outside upper center")
-    save(fig, "gap_model")
-    save(errors, "gap_range")
-
-
-def gap_figures():
-    with np.load(BUILD / "gap.npz") as d:
-        peak = abs(d["full"]).max()
-        save(panels(d, ["full", "linear1000", "spline1000", "assisted1000"],
-                    ["完整位置", "直线插值", "三次样条", "姿态辅助"],
-                    (2, 2), (6.22, 5.73), peak, -38, measured=True), "gap_image")
-        keys = ["spline1000", "assisted1000", "spline2000", "assisted2000"]
-        diff = {k: abs(abs(d[k])-abs(d["full"])) for k in keys}
-        diff.update(x=d["x"], y=d["y"])
-        fig = panels(diff, keys, ["三次样条，1 s", "姿态辅助，1 s", "三次样条，2 s", "姿态辅助，2 s"],
-                     (2, 2), (6.22, 5.73), peak, -48, measured=True)
-        fig.axes[-1].set_ylabel("相对幅度差 / dB")
-        save(fig, "gap_difference")
-
-    rows = np.genfromtxt(OUT / "gaps.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
-    widths = np.unique(rows["gap_ms"])
-    fig, (a, b) = plt.subplots(1, 2, figsize=(6.22, 3.12))
-    detail, axes = plt.subplots(2, 1, sharex=True, figsize=(6.22, 4))
-    for key, label, color, style, marker in GAP_STYLES:
-        m = rows[rows["method"] == key]
-        trial = m[m["gap_ms"] == 1000]
-        for ax, pair, col in [(a, axes[0], "range_mm"), (b, axes[1], "image_pct")]:
-            y = [np.median(m[col][m["gap_ms"] == w]) for w in widths]
-            for panel, xs, ys in [(ax, widths/1000, y), (pair, trial["start_s"]+2, trial[col])]:
-                panel.plot(xs, ys, label=label, c=color, ls=style, marker=marker, ms=4.5, mfc="white")
-    for ax, pair, name in zip((a, b), axes, ["斜距均方根误差 / mm", "幅度图误差 / %"]):
-        ax.set_yscale("log")
-        ax.set_xticks(widths/1000, ["0.25", "0.5", "1", "1.5", "2"])
-        lines(ax, "位置缺口长度 / s", name)
-        lines(pair, "", name)
-    axes[1].set_xticks(np.arange(18, 47, 4))
-    axes[1].set_xlabel("孔径中心时刻 / s")
-    for f in (fig, detail):
-        f.legend(*f.axes[0].get_legend_handles_labels(), ncols=4, loc="outside upper center")
-    save(fig, "gap_length")
-    save(detail, "gap_windows")
-
 
 
 def boat_figures():
@@ -591,46 +187,343 @@ def boat_figures():
     save(fig, "speeds")
 
 
-def airborne_figures():
-    meta, d = read_radar()
-    position_record(d, meta["pri"])
-    gap_paths(d, meta["pri"])
-    gap_figures()
-    t, pos = survey_tracks(d["pos"], d["counts"], meta["pri"])
-    fig, (a, b) = plt.subplots(2, 1, figsize=(6.22, 3.6), sharex=True)
-    for key, name, c, ls in [("line", "匀速直线", PURPLE, "-."), ("1", "1 Hz", ORANGE, "--"),
-                             ("2.5", "2.5 Hz", BLUE, "-")]:
-        e = range_stats(pos[key], pos["full"], t)[0]*1000
-        a.plot(t, e, label=name, c=c, ls=ls)
-        if key != "line":
-            b.plot(t, e, c=c, ls=ls)
-    a.legend(ncols=3, loc="lower center", bbox_to_anchor=(.5, .99))
-    lines(a, "", "斜距差 / mm")
-    lines(b, "孔径时间 / s", "局部放大 / mm")
-    save(fig, "measured_path")
-
-    with np.load(BUILD / "airborne.npz") as d:
-        peak = abs(d["full"]).max()
-        save(panels(d, ["line", "full"], ["匀速直线", "同步位置"],
-                    (1, 2), (6.22, 3.03), peak, -38, measured=True), "observed")
-        save(panels(d, ["1", "2.5"], ["1 Hz 位置节点", "2.5 Hz 位置节点"],
-                    (1, 2), (6.22, 3.03), peak, -38, measured=True), "airborne")
-        save(panels(d, ["gate", "phase"], ["仅更新距离门", "仅更新相位"],
-                    (1, 2), (6.22, 3.08), peak, -38, measured=True), "measured_channels")
+def data(name):
+    return np.genfromtxt(OUT/(name+".csv"), delimiter=",", names=True, dtype=None, encoding="utf-8")
 
 
-def draw(solution):
-    study_design()
-    sensitivity()
+def double_points():
+    with np.load(BUILD/"double.npz") as z:
+        fig, axes = plt.subplots(1, 3, figsize=(6.24, 2.25), sharex=True, sharey=True)
+        for j, (a, (key, name, *_)) in enumerate(zip(axes, CURVES)):
+            im = a.imshow(abs(z[key])**2, origin="lower", extent=(-1.505, 1.505, -1.82, 1.82),
+                          cmap=AMPLITUDE, vmin=0, vmax=1, interpolation="nearest", aspect="auto")
+            a.plot([-.25, .25], [1.44]*2, "v", color="white", ms=4)
+            a.set(title=f"({chr(97+j)})  {name}", xlabel="沿航向 / m",
+                  xlim=(-1.18, 1.18), xticks=(-1, 0, 1), yticks=(-1, 0, 1))
+        axes[0].set_ylabel("横航向 / m")
+        fig.colorbar(im, ax=axes, pad=.015, label="相对功率")
+        save(fig, "double")
+
+
+def design():
+    fig, ax = plt.subplots(figsize=(6.2, 3.08))
+    ax.set(xlim=(0, 100), ylim=(0, 53))
+    ax.axis("off")
+
+    def box(x, y, w, label, color=INK):
+        ax.add_patch(Rectangle((x-w/2, y-3.6), w, 7.2, fill=False, edgecolor=color, lw=.85))
+        ax.text(x, y, label, ha="center", va="center")
+
+    def arrow(x, y, u, v):
+        ax.annotate("", (u, v), (x, y), arrowprops=dict(arrowstyle="-|>", color=INK, lw=.8,
+                                                         shrinkA=1, shrinkB=1))
+
+    for y, label in [(50, "(a)  实测 GNSS 航迹与双点回波仿真"), (22, "(b)  同一航次的位置与实测雷达回波")]:
+        ax.text(.8, y, label, va="center", fontsize=10.5)
+    for y, first, second in [(42, "GPS 位置与速度", "三种插值航迹"),
+                             (32, "Galileo 参考航迹", "双点仿真回波"),
+                             (14, "等间隔位置", "插值航迹"),
+                             (4, "实测差频信号", "复距离像")]:
+        box(13, y, 24, first)
+        box(41, y, 22, second, BLUE if y in (42, 14) else INK)
+        arrow(25, y, 30, y)
+        arrow(52, y, 58, y+(2.8 if y in (32, 4) else -2.8))
+    for y in (37, 9):
+        box(65, y, 14, "反投影")
+        arrow(72, y, 77, y if y == 37 else 14)
+    box(88, 37, 22, "双点分辨检验", GREEN)
+    box(88, 14, 22, "初始图像")
+    box(88, 4, 22, "残余相位校正", GREEN)
+    arrow(88, 10.4, 88, 7.6)
+    save(fig, "design")
+
+
+def navigation(sol):
+    fig, (a, b) = plt.subplots(2, 1, figsize=(6.22, 3.04))
+    t = sol["t"]-sol["t"][0]
+    a.plot(t, np.linalg.norm(sol["gps_v"], axis=1), color=BLUE, lw=1.)
+    a.axvspan(60, 64, color=ORANGE, alpha=.35)
+    a.set(xlim=(0, 120), xticks=np.arange(0, 121, 20), title="(a)  GNSS 航段的多普勒测速结果")
+    lines(a, "相对时间 / s", "速率 / (m/s)")
+    m, d = read_radar()
+    t = (d["counts"]-d["counts"][0])*m["pri"]
+    b.plot(t, d["pos"][:, 2], color=BLUE)
+    for j in range(6):
+        if j % 2 == 0:
+            b.axvspan(8*j, 8*j+8, color=SKY, alpha=.18)
+    b.set(xlim=(0, 48), xticks=np.arange(0, 49, 8), title="(b)  实测雷达航段的高度变化与孔径划分")
+    b.ticklabel_format(useOffset=False)
+    lines(b, "相对时间 / s", "高度 / m")
+    save(fig, "flight")
+
+
+def between_nodes(sol, methods):
+    t = sol["t"]-sol["t"][0]
+    seg = t[[312, 314]]  # 约 62.4 至 62.8 s
+    tt = np.linspace(*seg, 151)
+    line = methods["linear"](tt)
+    los = CENTER/np.linalg.norm(CENTER)
+    v = methods["velocity"](seg, 1) @ los
+    u = np.diff(methods["velocity"](seg) @ los)/np.diff(seg)
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.23, 2.68))
+    for ax in (a, b):
+        for key, label, color, style in CURVES:
+            f = methods[key]
+            y = (f(tt)-line) @ los
+            if ax is b:
+                y = f(tt, 1) @ los-u if key != "linear" else np.zeros_like(tt)
+            ax.plot(tt-seg[0], 1000*y, style, color=color, label=label, lw=1.65)
+        ax.set(xticks=[0, .1, .2, .3, .4], xlim=(-.01, .41))
+    a.scatter(seg-seg[0], np.zeros(2), color=INK, s=17, zorder=5)
+    b.scatter(seg-seg[0], (v-u)*1000, s=20, color=BLUE, zorder=5, clip_on=False)
+    lines(a, "节点后时间 / s", "相对位移 / mm")
+    lines(b, "节点后时间 / s", "相对速度 / (mm/s)")
+    a.set_title("(a)  相对两端连线的位移")
+    b.set_title("(b)  相对区间平均值的速度")
+    fig.legend(*a.get_legend_handles_labels(), loc="outside lower center", ncols=3)
+    save(fig, "segment")
+
+
+def midpoint():
+    d = data("midpoint")
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.25, 2.74))
+    pick = (d["time_s"] > 60) & (d["time_s"] < 64)
+    t = d["time_s"][pick]
+    for key, name, col, style in CURVES:
+        y = d[key+"_mm"]
+        a.plot(t, y[pick], style, marker="o", ms=3.8, mfc="white", color=col, label=name)
+        b.plot(np.sort(abs(y-d["gal_mm"])), 100*(np.arange(len(d))+1)/len(d),
+               style, color=col, label=name)
+    a.plot(t, d["gal_mm"][pick], "x", ms=5, color=INK, label="Galileo", zorder=5)
+    a.set(xticks=np.arange(60, 65), title="(a)  孔径内的 10 个中点", xlim=(60, 64))
+    b.set(ylim=(0, 102), xlim=(0, 28), title="(b)  全航段的 300 个中点")
+    lines(a, "相对时间 / s", "偏离两端连线的位移 / mm")
+    lines(b, "位移差绝对值 / mm", "累计比例 / %")
+    fig.legend(*a.get_legend_handles_labels(), loc="outside lower center", ncols=4)
+    save(fig, "midpoint")
+
+
+def phasors(sol, paths, axes):
+    ideal = centered(interpolants(sol, axes, "gal")["spline"], MIDDLE)
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.23, 2.78))
+    for key, name, col, style in CURVES:
+        _, residual, eta = range_stats(centered(paths[key], MIDDLE), ideal)
+        a.plot(TIME+MIDDLE, residual*1e3, style, lw=1.4, color=col, label=name)
+        z = np.r_[0, np.exp(1j*K*residual).cumsum()]/len(TIME)
+        b.plot(z.real, z.imag, style, color=col)
+        b.scatter(z.real[-1], z.imag[-1], c=col, s=15)
+        dy = .04 if key == "velocity" else -.09
+        b.text(z.real[-1], z.imag[-1]+dy, f"{eta:.2f}", ha="center", color=INK)
+    a.set(xticks=range(60, 65), xlim=(60, 64), title="(a)  去除常量与线性项后的斜距差")
+    b.axhline(0, color=INK, lw=.6, zorder=-1)
+    b.set(xlim=(-.04, 1.03), ylim=(-.33, .35), aspect="equal", title="(b)  单位相量的累加轨迹")
+    lines(a, "相对时间 / s", "斜距残差 / mm")
+    lines(b, "实部", "虚部")
+    a.legend(loc="best", fontsize=8.6)
+    save(fig, "phasors")
+
+def double_profiles():
+    with np.load(BUILD/"profiles.npz") as d:
+        x = d["x"]
+        profiles = d["profiles"].reshape(-1, 3, len(x))
+    rows = data("targets")
+    valid = rows[(rows["reference"] == "spline") & (rows["hz"] == 2.5)]["resolved"].reshape(-1, 3)
+    fig, axes = plt.subplots(1, 3, figsize=(6.25, 3.61), sharey=True)
+    for i, (a, (_, name, *_)) in enumerate(zip(axes, CURVES)):
+        image = a.imshow(db(profiles[:, i], 1.), extent=(-1.505, 1.505, 30.5, .5), aspect="auto",
+                         cmap=AMPLITUDE, vmin=-22, vmax=0, interpolation="nearest")
+        missed = 1+np.flatnonzero(~valid[:, i].astype(bool))
+        a.scatter(np.full(len(missed), 1.38), missed, color=RED, s=10, marker="x", lw=.85, zorder=3)
+        a.scatter([-.25, .25], [0., 0.], marker="v", color=INK, s=13, clip_on=False)
+        a.set(title=f"({chr(97+i)})  {name}", xlabel="沿航向 / m", xticks=(-1, 0, 1),
+              yticks=[1, 5, 10, 15, 20, 25, 30], xlim=(-1.23, 1.52), ylim=(30.5, -1.0))
+        a.axvspan(1.23, 1.52, color="white")
+    axes[0].set_ylabel("孔径序号")
+    fig.colorbar(image, ax=axes, ticks=(-20, -15, -10, -5, 0), pad=.02, label="相对幅度 / dB")
+    save(fig, "profiles")
+
+    fig, axes = plt.subplots(1, 2, figsize=(6.25, 2.84), sharey=True)
+    for ax, j in zip(axes, (15, 29)):
+        for loc in (-.25, .25):
+            ax.axvline(loc, c=INK, alpha=.7, ls=":", lw=.85)
+        for cut, (_, name, col, style) in zip(profiles[j], CURVES):
+            ax.plot(x, cut, style, color=col, label=name)
+        ax.set(xticks=(-1, -.5, 0, .5, 1), xlim=(-1, 1), ylim=(0, 1.09))
+        lines(ax, "沿航向 / m", "")
+    axes[0].set(title="(a)  第 16 个孔径", ylabel="相对幅度")
+    axes[1].set_title("(b)  第 30 个孔径")
+    axes[1].legend(loc="upper right", fontsize=8.3, handlelength=1.55)
+    save(fig, "cuts")
+
+
+def time_scale():
+    fig, ax = plt.subplots(figsize=(6.18, 1.95))
+    ax.set(xlim=(-.22, 1.27), ylim=(-.35, 2.7))
+    ax.axis("off")
+    for y, xs, label, col in [(2.18, np.arange(4)*.4, "GPS 位置与速度", BLUE),
+                               (1.17, np.arange(7)*.2, "Galileo 位置", INK),
+                               (.16, (np.arange(307)+.5)/256, "雷达脉冲", GREEN)]:
+        ax.text(-.022, y, label, ha="right", va="center", color=col)
+        ax.hlines(y, 0, 1.2, color=INK, lw=.6)
+        if label == "雷达脉冲":
+            ax.vlines(xs, -.04, .36, color=col, lw=.43)
+        else:
+            ax.plot(xs, np.full_like(xs, y), "o", ms=5.1, color=col)
+    for i in range(7):
+        x = i*.2
+        ax.plot([x]*2, [.37, 2.13 if i % 2 == 0 else 1.12], color=INK, alpha=.47, ls=":", lw=.8)
+        if i % 2:
+            ax.plot(x, 1.17, "o", mfc=ORANGE, mec=ORANGE, ms=5.4)
+        else:
+            ax.text(x, 2.44, f"{x:.1f} s", ha="center")
+    ax.text(.6, 1.48, "中间历元", color=RED, ha="center")
+    save(fig, "time_scale")
+
+
+def prediction():
+    d = data("positions")
+    pos = np.column_stack([d[k] for k in ("x_m", "y_m", "z_m")])
+    vel = np.column_stack([d[k] for k in ("vx_ms", "vy_ms", "vz_ms")])
+    expected = 1000*chord_departure(d["gps_s"], pos, vel)
+    observed = data("midpoint")["gal_mm"]
+    q, actual = np.sqrt(np.mean(np.array([expected, observed]).reshape(2, -1, 10)**2, axis=2))
+    scores = data("targets")
+    rows = scores[(scores["reference"] == "spline") & (scores["hz"] == 2.5)
+                  & (scores["method"] == "linear")]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.25, 2.66), sharex=True)
+    a.plot([3, 19], [3, 19], ":", color=INK, lw=.8)
+    a.scatter(q, actual, color=BLUE, s=15)
+    for ok, c, mark, label in [(1, BLUE, "o", "已分辨"), (0, RED, "x", "未分辨")]:
+        keep = rows["resolved"] == ok
+        b.scatter(q[keep], rows["residual_mm"][keep], color=c, marker=mark, label=label, s=19)
+    a.set(title="(a)  Galileo 中点检验", aspect="auto")
+    b.set_title("(b)  直线插值的成像结果")
+    b.legend(loc="upper left", fontsize=8.5, handletextpad=.18)
+    for ax, ylabel in [(a, "实测偏离量均方根 / mm"), (b, "斜距残差均方根 / mm")]:
+        ax.set(xticks=[4, 8, 12, 16], xlim=(3, 19))
+        lines(ax, "GPS 预计偏离量均方根 / mm", ylabel)
+    save(fig, "prediction")
+
+
+def gnss_figures(sol):
+    axes = local_axes(sol["gal"])
+    paths = interpolants(solve(stride=2), axes)
+    double_points()
+    design()
     geometry()
-    branches()
     aperture()
-    alignment(solution)
-    navigation(solution)
-    point_figures()
-    statistics()
-    compensation()
-    airborne_figures()
+    sensitivity()
+    between_nodes(sol, paths)
+    navigation(sol)
+    time_scale()
+    midpoint()
+    phasors(sol, paths, axes)
+    double_profiles()
+    prediction()
+
+
+def spatial_split():
+    fig, ax = plt.subplots(figsize=(6.22, 2.02))
+    ax.set(xlim=(-.25, 16.25), ylim=(-.4, 5.5))
+    ax.axis("off")
+    colors = (BLUE, ORANGE)
+    for j in range(6):
+        for i, color in enumerate(colors):
+            x = (16*j+1+8*i)/6
+            ax.add_patch(Rectangle((x, .48), 1, 1.21, fc=color, alpha=.85))
+        ax.text((16*j+8)/6, .17, f"{16*j-40} m", ha="center", va="center")
+    for j in range(7):
+        ax.plot([16*j/6]*2, [.45, 1.73], lw=.6, c=INK)
+    for x, label, color in zip((1, 9), ("估计区", "检验区"), colors):
+        ax.add_patch(Rectangle((x, 3.45), 6, 1.08, fc=color, alpha=.27, ec=color))
+        ax.text(x+3, 3.98, label+"  6 m", va="center", ha="center")
+    ax.text(8, 3.98, "2 m", va="center", ha="center")
+    for x in (0, 16):
+        ax.plot([x]*2, [3.4, 4.6], c=INK, lw=.8)
+        ax.plot([x, (32+x)/6], [3.4, 1.75], color=INK, ls=":", lw=.8)
+    ax.text(8, 5.08, "一个 16 m 区间内的条带分配", ha="center")
+    ax.text(8, 2.40, "地面径向各区间中心坐标", ha="center")
+    save(fig, "strips")
+
+
+def real_images():
+    fig, axes = plt.subplots(2, 3, figsize=(6.26, 4.12), sharex=True, sharey=True)
+    keys = ("spline", "record", "focused")
+    for j, label in enumerate(("三次样条", "逐扫频位置", "样条与自聚焦")):
+        axes[0, j].set_title(f"({chr(97+j)})  {label}")
+        axes[1, j].set_xlabel("地面径向 / m")
+    for t, row in zip((0, 40), axes):
+        with np.load(BUILD/f"image{t}.npz") as z:
+            ref = max(abs(z[k]).max() for k in keys)
+            for key, a in zip(keys, row):
+                im = a.imshow(db(z[key], ref), origin="lower", extent=(-48, 48, -48, 48),
+                              vmin=-42, vmax=0, cmap=AMPLITUDE, interpolation="nearest")
+                a.set(xticks=(-32, 0, 32), yticks=(-32, 0, 32))
+            row[0].set_ylabel(f"{t}–{t+8} s\n切向 / m")
+    fig.colorbar(im, ax=axes, pad=.016, label="相对幅度 / dB")
+    save(fig, "focus")
+
+    with np.load(BUILD/"image40.npz") as z:
+        x = (GRID >= -17) & (GRID < 17)
+        y = (GRID >= -27) & (GRID < 7)
+        region = {k: z[k][np.ix_(y, x)] for k in ("spline", "focused")}
+        ref = max(abs(a).max() for a in region.values())
+        region.update(x=GRID[x], y=GRID[y])
+        fig = panels(region, ("spline", "focused"), ("三次样条", "样条与自聚焦"),
+                     (1, 2), (6.23, 3.19), ref, -32, measured=True)
+        save(fig, "detail")
+
+
+def column_plots():
+    result = data("widths")
+    fig, axes = plt.subplots(1, 2, figsize=(6.27, 2.87))
+    for i, (ax, t) in enumerate(zip(axes, (0, 40))):
+        rows = result[result["start_s"] == t]
+        x = rows["radial_m"][0]
+        col = abs(GRID-x).argmin()
+        with np.load(BUILD/f"image{t}.npz") as z:
+            for k, name, c, ls in [("spline", "三次样条", ORANGE, "--"),
+                                    ("focused", "样条与自聚焦", BLUE, "-")]:
+                p = abs(z[k][:, col])**2
+                width = rows[rows["method"] == k]["width_m"][0]
+                ax.plot(GRID, p*100/p.sum(), ls, c=c, label=f"{name}  {width:.1f} m")
+        ax.set(xlim=(4, 25) if i == 0 else (14, 36), ylim=(0, 8.8 if i == 0 else 19),
+               title=f"({chr(97+i)})  {t}–{t+8} s，径向坐标 {x:g} m")
+        ax.legend(loc="upper right", fontsize=8.6)
+        lines(ax, "切向坐标 / m", "" if i else "像素能量占全列比例 / %")
+    save(fig, "columns")
+
+
+def paired_results():
+    q = data("quality")
+    q = q[q["region"] == "test"]
+    widths = data("widths")
+    fig, axes = plt.subplots(1, 2, figsize=(6.24, 2.76))
+    for ax, d, col, label, title in [
+            (axes[0], q, "share_pct", "能量占比 / %", "(a)  检验区最亮的 1% 像素"),
+            (axes[1], widths, "width_m", "宽度 / m", "(b)  固定剖面上的半能量宽度")]:
+        for k, name, c, ls, marker in [("spline", "三次样条", ORANGE, "--", "s"),
+                                       ("record", "逐扫频位置", INK, ":", "+"),
+                                       ("focused", "样条与自聚焦", BLUE, "-", "o")]:
+            y = d[d["method"] == k]
+            ax.plot(y["start_s"], y[col], ls, c=c, marker=marker,
+                    ms=5, mfc="white", label=name, clip_on=False)
+        ax.set(xticks=np.arange(0, 48, 8), title=title)
+        lines(ax, "孔径起始时间 / s", label)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncols=3)
+    save(fig, "changes")
+
+
+def radar_figures():
+    spatial_split()
+    real_images()
+    column_plots()
+    paired_results()
+
+
+def draw(sol):
+    gnss_figures(sol)
+    radar_figures()
 
 
 if __name__ == "__main__":

@@ -82,7 +82,7 @@ def prepare_flight(raw):
             f = line.split()
             if f[2] in ids and f[3] in ("C1C", "C2X"):
                 bias[f[2], f[3]] = float(f[7])*1e-9
-    # G16 无 C2X，Galileo 只用 E1 载波差分，均不参与双频伪距解。
+    # G16 无 C2X，Galileo 用于运动对照，均不参与双频伪距解。
     osb = [[bias.get((s, key), np.nan) for key in ("C1C", "C2X")] for s in ids]
     np.savez(DATA / "code.npz", ids=ids, orbit_t=list(orbit), clock_t=list(clock),
              xyz=[[row[s] for s in ids] for row in orbit.values()],

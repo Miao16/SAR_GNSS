@@ -57,9 +57,10 @@ class NavigationTest(unittest.TestCase):
         with np.load(DATA / "code.npz") as z:
             ids = z["ids"]
         t, _, obs = read_obs(DATA / "flight.obs", ids)
-        self.assertEqual(obs.shape, (601, 20, 3))
+        self.assertEqual(obs.shape, (601, 20, 4))
         self.assertAlmostEqual(t[-1]-t[0], 120.)
         self.assertEqual(obs[0, ids.tolist().index("G01"), 0], 22679405.305)
+        self.assertEqual(obs[0, ids.tolist().index("G01"), 3], -4110.391)
         self.assertTrue(np.isnan(obs[:, ids.tolist().index("G16"), 2]).all())
         data = (DATA / "flight.obs").read_text()
         i = data.index("\nG01 ")+1
@@ -67,6 +68,9 @@ class NavigationTest(unittest.TestCase):
             path = Path(tmp) / "loss.obs"
             path.write_text(data[:i+33]+"1"+data[i+34:])
             with self.assertRaisesRegex(ValueError, "失锁"):
+                read_obs(path, ids)
+            path.write_text(data.replace("C1X L1X D1X", "C1X L1X S1X"))
+            with self.assertRaisesRegex(ValueError, "观测列"):
                 read_obs(path, ids)
 
     def test_changed_archive_is_rejected(self):
