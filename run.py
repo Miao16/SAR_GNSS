@@ -5,9 +5,11 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.signal import find_peaks
 
-from experiment import (BUILD, MIDDLE, OUT, PAIR, boat_case, error_shapes, estimate_speed, measured,
-                        point_case, point_maps, range_stats, scatterers, tracks)
+from experiment import (BUILD, MIDDLE, OUT, PAIR, SWEEPS, boat_case, error_shapes, estimate_speed, measured,
+                        point_case, point_maps, range_stats, scatterers, scene_positions, tracks)
+from gap import BEFORE, CROSS_LENGTHS, calibrate, image_error
 from gnss import solve
+from prepare import read_radar
 from sar import K, T, TIME, backproject, compress, contrast, entropy, moving_image, oversample, simulate
 
 CENTERS = range(T//2, 120, T)
@@ -140,13 +142,43 @@ def cross_motion(sol):
 
 
 def airborne():
-    x, y, images, stats = measured()
-    np.savez(BUILD / "airborne.npz", x=x, y=y, **images)
-    table("nodes", "method residual_mm coherence", stats)
-    baseline = abs(images["line"]).max()
-    table("airborne", "method gain_db entropy contrast",
-          [[name, 20*np.log10(abs(im).max()/baseline), entropy(im), contrast(im)]
-           for name, im in images.items()])
+    meta, radar = read_radar()
+    coeff = calibrate(scene_positions(radar["pos"][:BEFORE]), radar["att"][:BEFORE], meta["pri"])
+    table("calibration", "radial tangent height", coeff)
+    windows, pose, trials, channels = [], [], [], []
+    # 每个孔径保留一个插值边界节点，余下的不足 4 s，不补零。
+    starts = range(0, len(radar["counts"])-SWEEPS, SWEEPS)
+    for i, start in enumerate(starts, 1):
+        print(f"实测回波成像  {i}/{len(starts)}", flush=True)
+        x, y, images, stats, gaps, examples = measured(meta, radar, start, coeff)
+        if start == BEFORE:
+            np.savez(BUILD / "gap.npz", x=x, y=y, full=images["full"], **examples)
+        span = slice(start, start+SWEEPS)
+        t = start*meta["pri"]
+        yaw = np.unwrap(radar["att"][span, 2].astype(float))
+        trials.extend([t, *row] for row in gaps)
+        if examples:
+            for width in CROSS_LENGTHS:
+                for key in ("spline", "gate", "phase", "assisted"):
+                    scores = image_error(examples[key+str(width)], images["full"])
+                    channels.append([t, width, key, *scores])
+        pose.extend([t, np.degrees(np.ptp(yaw)), *row] for row in stats)
+        baseline = abs(images["line"]).max()
+        rows = [[key, 20*np.log10(abs(im).max()/baseline), entropy(im), contrast(im)]
+                for key, im in images.items()]
+        windows.extend([t, *row] for row in rows)
+        if start == 0:
+            np.savez(BUILD / "airborne.npz", x=x, y=y, **images)
+            table("nodes", "method residual_mm coherence", stats)
+            table("airborne", "method gain_db entropy contrast", rows)
+            regions(x, y, images)
+    table("gaps", "start_s gap_ms method position_mm range_mm edge_mps image_pct correlation peak_db", trials)
+    table("gap_channels", "start_s gap_ms method image_pct correlation peak_db", channels)
+    table("radar_windows", "start_s method gain_db entropy contrast", windows)
+    table("pose", "start_s yaw_span_deg method residual_mm coherence", pose)
+
+
+def regions(x, y, images):
     rows = []
     for side_y, iy in (("-", y < 0), ("+", y >= 0)):
         for side_x, ix in (("-", x < 0), ("+", x >= 0)):
@@ -159,16 +191,24 @@ def airborne():
 
 
 if __name__ == "__main__":
-    from figures import draw
+    from argparse import ArgumentParser
+    from figures import boat_figures, draw, setup
 
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--ship", action="store_true", help="单独运行早期的运动目标仿真")
+    args = parser.parse_args()
     OUT.mkdir(exist_ok=True)
     BUILD.mkdir(exist_ok=True)
+    setup()
     s = solve()
-    navigation(s)
-    sampling(s)
-    points(s)
-    airborne()
-    cross_motion(s)
-    speed_check(s)
-    boats(s)
-    draw(s)
+    if args.ship:
+        cross_motion(s)
+        speed_check(s)
+        boats(s)
+        boat_figures()
+    else:
+        navigation(s)
+        sampling(s)
+        points(s)
+        airborne()
+        draw(s)

@@ -1,6 +1,29 @@
 # 数据与复现
 
-在项目根目录执行 `python prepare.py`，脚本核验原始文件的 SHA-256 后在本目录生成四个文件。同名样本会被覆盖。Linux 下用 `sha256sum -c data/SHA256SUMS` 对照[本次生成的校验值](SHA256SUMS)。复现环境采用单线程 BLAS 与 OpenMP，环境变量为 `OPENBLAS_NUM_THREADS=1` 和 `OMP_NUM_THREADS=1`。不同数值库、压缩库和字体版本可能影响末位、存档字节或图形渲染。
+在仓库根目录运行 `python prepare.py`。定位和雷达压缩包都支持断点续传。程序核验各包的 SHA-256，成功提取数据后移除临时包。已有完整样本时可离线运行。用 `sha256sum -c data/SHA256SUMS` 核验四个输入文件。实验使用单线程 BLAS 和 OpenMP，环境变量为 `OPENBLAS_NUM_THREADS=1` 和 `OMP_NUM_THREADS=1`。
+
+## 同一航次的无人机位置、姿态和雷达回波
+
+Henrik Forstén 公开了 [无人机系统](https://hforsten.com/homemade-polarimetric-synthetic-aperture-radar-drone.html)、[实测雷达包](https://hforsten.com/sar.safetensors.zip)和 [torchbp 处理示例](https://github.com/Ttl/torchbp/tree/master/examples)。[字段说明](https://github.com/Ttl/torchbp/blob/master/examples/sar_process_safetensor_min_entropy.py)说明位置和天线欧拉角的排列。[差频处理](https://github.com/Ttl/torchbp/blob/master/examples/sar_process_safetensor_gpga.py)给出了距离与相位约定。原始数据未见明确再分发许可，仅提供来源、校验值与获取代码。
+
+压缩包约 711 MB，原文件 `sar.safetensors` 共 2 037 146 088 字节。`prepare.read_radar` 按文件头中的偏移只读映射各字段。
+
+| 字段 | 本实验使用的数据 |
+|:---|:---|
+| `data` | 51 200 次实测扫频，单通道，每次 19 880 个有符号 16 位差频样本 |
+| `counts` | 60 007 至 111 206，连续计数。计数差乘以 0.001 s 得到相对时间 |
+| `pos` | 数据集局部三维位置，单位 m |
+| `att` | 三个天线欧拉角，单位 rad。第三分量用于相对航向变化 |
+| `pri, fsample, fc, bw` | 扫频周期 1 ms，采样率 50 MHz，中心频率约 5.801 GHz，有效带宽 497 MHz |
+
+每条扫频有对应位置和姿态，无法据此推断原始 GNSS 采样率。文件中没有接收机原始观测、原始惯性测量或独立定位真值。以首 4 000 次扫频的平均水平位置为原点，地面中心的局部偏移为 (970, −636, 0) m。横轴沿此偏移的水平方向，纵轴逆时针转 90°，地面高程为 0 m。沿用样例的 0.5 m 系统距离延迟。
+
+### 实验条件
+
+- 对前 48 s 取 12 个不重叠的 4 s 孔径。保留第 48 s 位置用于最后一个插值端点。完整航迹、匀速直线、抽稀位置与两种假设杆臂使用相同回波和地面网格。±0.30 m 杆臂是人为设定的敏感性检验。
+- 前 16 s 用于标定。后续孔径中心从 18 s 至 46 s，间隔 4 s。只将缺口两端之间的位置设为缺测，同步姿态仍可用。例如 1 s 缺口遮蔽 999 个位置。完整位置及其图像作为恢复程度的参考，这项实验不能替代真实 GNSS 失锁试验。
+- `gaps.csv` 中 `position_mm` 与 `range_mm` 分别是缺口内三维位置和中心斜距的均方根误差。`edge_mps` 取两个接缝前后各 5 ms 平均速度差的较大值，单位 m/s。`image_pct` 为幅度图差的二范数除以完整幅度图的二范数，再乘 100。`correlation` 为归一化复内积的模。`peak_db` 以完整图像峰值为基准。
+- `gap_channels.csv` 中 `spline` 和 `assisted` 两项分别用三次样条、姿态辅助航迹成像。`gate` 和 `phase` 分别只将样条给出的取样距离、校正相位替换为姿态辅助值。`radar_windows.csv` 中对应的基准和替换项是直线与逐扫频位置。
 
 ## 无人机实测 GNSS
 
@@ -12,20 +35,6 @@ Berkay Bahadur、Cemali Altuntas、Yasin Demirel、Taylan Ocalan、Tarik Turk，
 | `code.npz` | COD0MGXFIN_20223090000 系列。`ids` 为 20 个卫星编号，`orbit_t` 和 `clock_t` 为当日 GPS 秒。`xyz` 为 14×20×3 的地固系卫星坐标，单位 m。`dt` 为 9×20 的卫星钟差，`osb` 为 20×2 的 C1C、C2X 码偏差，单位 s。缺测以 NaN 表示。 |
 | `photo.csv` | input_example.csv 与 output.txt 按照片名关联的 68 个曝光记录。第 2234 GPS 周的周内秒减去 518400 得到日内秒，经度和纬度用度，椭球高用 m。该文件是同源处理结果。 |
 
-所选航次没有随附雷达回波。点目标和 21 点船舶为模拟场景，基带复回波按固定随机种子生成。Galileo 与 GPS 共享接收机，同时缺失的运动无法由两条轨迹的差异识别。
+该航次与雷达实验相互独立，没有随附雷达回波。点目标为模拟场景，基带复回波按固定随机种子生成。Galileo 与 GPS 共享接收机，同时缺失的运动无法由两条轨迹的差异识别。
 
 双点沿航向位于 −0.25 m 和 0.25 m。`results/pairs.csv` 记录最强两峰中较大的位置偏差，以及弱峰相对于几何中点的幅度差。两峰偏差均不超过 0.10 m 且幅度差达到 3 dB 时，`resolved` 为 1。
-
-## 无人机实测雷达与位置
-
-Henrik Forstén 的 [torchbp 样例说明](https://github.com/Ttl/torchbp/tree/master/examples)、[雷达数据](https://hforsten.com/sar.safetensors.zip)、[处理示例](https://github.com/Ttl/torchbp/blob/master/examples/sar_process_safetensor_gpga.py)与[无人机系统介绍](https://hforsten.com/homemade-polarimetric-synthetic-aperture-radar-drone.html)。原始雷达包未见明确的再分发许可，仅提供来源和提取方法。该航次与前述 GNSS 实验不同。
-
-[提取脚本](../prepare.py)以 HTTP 字节区间请求获取压缩包的前 54 MiB。按本版本的文件布局提取以下字段，保存为 `sweeps.npz`。
-
-| 字段 | 含义 |
-|:---|:---|
-| `beat` | 第一个通道的 4000 条实测差频记录，每条含 19880 个有符号 16 位采样值。 |
-| `counts`、`pos` | 计数 60007 至 64007 及对应局部三维位置，单位 m。最后一个位置仅作为插值边界。以首条为零时刻，相对时间为计数差乘以扫频周期。 |
-| `pri`、`fs`、`fc`、`bw` | 扫频周期 0.001 s，采样率 50 MHz，中心频率约 5.801 GHz，带宽 497 MHz。 |
-
-同步位置的间隔为 1 ms，无法据此推断 GNSS 的原生观测率，也没有独立位置真值。以 4000 次观测的平均平面位置为原点，选取原坐标方向上偏移 (970, −636, 0) m 的场景中心，保持原高程基准。局部横轴为地面径向，纵轴与其正交，成像平面高程为 0 m。等效系统距离延迟沿用作者的 0.5 m。全幅与分区结果共用一组回波、窗函数和网格。

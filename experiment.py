@@ -5,12 +5,13 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.signal import savgol_filter
 
-from gnss import DATA
+from gap import BEFORE, gap_trials
 from sar import (C, DR, K, R0, TIME, backproject, compress, entropy, fmcw_profiles, moving_image,
                  oversample, simulate)
 
 OUT = Path(__file__).resolve().parent / "results"
 BUILD = OUT.parent / "build"
+SWEEPS = 4000
 MIDDLE = 62
 CENTER = np.array([0., -480., 150.])
 PAIR = ((-0.25, 0., 1.), (0.25, 0., 1.))
@@ -44,16 +45,23 @@ def range_stats(pos, ref, time=TIME, k=K, weights=None):
     return e, residual, abs(np.average(np.exp(1j*k*residual), weights=weights))
 
 
-def survey_tracks(pos, counts, pri):
-    """将实测航迹投影到局部地面，x 指向选定区域，y 垂直于 x。"""
-    t = (counts-counts[0])*pri
-    if not np.all(np.diff(counts) == 1) or len(pos) != len(t):
-        raise ValueError("扫频时刻与位置节点不一致")
+def scene_positions(pos):
     center = np.array([970., -636., 0.])
     u = center/np.linalg.norm(center)
     axes = np.array([u, [-u[1], u[0], 0], [0., 0., 1.]])
-    p = (pos - [*pos[:-1, :2].astype(float).mean(0), 0.] - center) @ axes.T
-    # 多留的一个位置节点使所有插值曲线覆盖最后一发扫频。
+    origin = [*pos[:SWEEPS, :2].astype(float).mean(0), 0.]
+    return (pos-origin-center) @ axes.T
+
+
+def survey_tracks(pos, counts, pri, start=0):
+    """同一地面网格用于全航段。以第一段测线的平均水平位置确定场景中心。"""
+    idx = slice(start, start+SWEEPS+1)
+    if (len(pos) != len(counts) or len(counts[idx]) != SWEEPS+1
+            or not np.all(np.diff(counts[idx]) == 1)):
+        raise ValueError("扫频时刻与位置节点不一致")
+    t = (counts[idx]-counts[start])*pri
+    p = scene_positions(pos)[idx]
+    # 末端节点只用于插值，回波窗口左闭右开。
     full = p[:-1]
     dt = t[:-1]-t[:-1].mean()
     line = full.mean(0)+dt[:, None]*(dt @ full)/(dt @ dt)
@@ -65,13 +73,26 @@ def survey_tracks(pos, counts, pri):
     return t[:-1], paths
 
 
-def measured(data=DATA):
-    with np.load(data / "sweeps.npz") as d:
-        t, paths = survey_tracks(d["pos"], d["counts"], float(d["pri"]))
-        rc, r0, dr = fmcw_profiles(d["beat"], float(d["fs"]), float(d["bw"]))
-        k = 4*np.pi*float(d["fc"])/C
+def yaw_offset(pos, yaw, lever):
+    """假设杆臂在孔径中心沿切向，仅注入实测航向变化引起的水平位移。"""
+    angle = yaw.astype(float)-yaw[len(yaw)//2]
+    trial = pos.copy()
+    trial[:, 0] -= lever*np.sin(angle)
+    trial[:, 1] += lever*(np.cos(angle)-1)
+    return trial
+
+
+def measured(meta, radar, start, coeff):
+    t, paths = survey_tracks(radar["pos"], radar["counts"], meta["pri"], start)
+    span = slice(start, start+SWEEPS)
+    rc, r0, dr = fmcw_profiles(radar["data"][span, 0], meta["fsample"], meta["bw"])
+    k = 4*np.pi*meta["fc"]/C
     x, y = np.arange(-240, 241)/5, np.arange(-120, 121)*0.4
     w = np.hanning(len(t))
+    yaw = radar["att"][span, 2].astype(float)
+    # 杆臂为人为设定，原数据没有给出安装标定值。
+    for name, length in (("minus", -0.30), ("plus", 0.30)):
+        paths[name] = yaw_offset(paths["full"], yaw, length)
     images = {}
     stats = []
     for name, pos in paths.items():
@@ -80,7 +101,17 @@ def measured(data=DATA):
         images[name] = backproject(rc, pos, x, y[:, None], r0, dr, k, w)
     for name, gate, phase in [("gate", "full", "line"), ("phase", "line", "full")]:
         images[name] = backproject(rc, paths[gate], x, y[:, None], r0, dr, k, w, phase_pos=paths[phase])
-    return x, y, images, stats
+
+    def focus(span, position, phase_pos=None):
+        weight = w[span]
+        partial = backproject(rc[span], position, x, y[:, None], r0, dr, k, weight, phase_pos=phase_pos)
+        return partial*(weight.sum()/w.sum())
+
+    gaps, examples = [], {}
+    if start >= BEFORE:
+        gaps, examples = gap_trials(paths["full"], radar["att"][span], meta["pri"],
+                                    coeff, focus, images["full"])
+    return x, y, images, stats, gaps, examples
 
 
 def two_points():

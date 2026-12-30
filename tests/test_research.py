@@ -1,19 +1,23 @@
 import tempfile
 import unittest
-from hashlib import sha256
+from hashlib import file_digest
+from http.client import IncompleteRead
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from experiment import estimate_speed, point_case, range_stats, scatterers, survey_tracks, tracks, two_points
+from experiment import (SWEEPS, estimate_speed, point_case, range_stats, scatterers, scene_positions,
+                        survey_tracks, tracks, two_points, yaw_offset)
+from gap import BEFORE, calibrate, fill_gap
 from gnss import C, DATA, fix, read_obs, solve, tdcp
 from run import mainlobe, pair_score
-from prepare import prepare_flight, prepare_radar
+from prepare import RADAR, RADAR_URL, ZIP_URL, download_archive, prepare_flight, prepare_radar, read_radar
 from sar import DR, FC, R0, TIME, backproject, compress, entropy, fmcw_profiles, oversample, simulate
 
 
-with_samples = unittest.skipUnless((DATA / "flight.obs").exists() or (DATA / "sweeps.npz").exists(),
-                                  "实测数据由 prepare.py 生成")
+with_samples = unittest.skipUnless((DATA / "flight.obs").exists(), "需要 GNSS 样本")
+with_radar = unittest.skipUnless(RADAR.exists(), "需要雷达原文件")
 
 
 class NavigationTest(unittest.TestCase):
@@ -23,7 +27,11 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(len(entries), 4)
         for entry in entries:
             digest, name = entry.split()
-            self.assertEqual(sha256((DATA / Path(name).name).read_bytes()).hexdigest(), digest, name)
+            source = DATA / Path(name).name
+            if source == RADAR and not RADAR.exists():
+                continue
+            with source.open("rb") as f:
+                self.assertEqual(file_digest(f, "sha256").hexdigest(), digest, name)
 
     def test_known_position_and_clock(self):
         sat = 2e7*np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]])
@@ -64,8 +72,37 @@ class NavigationTest(unittest.TestCase):
     def test_changed_archive_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "压缩包"):
             prepare_flight(b"incomplete")
-        with self.assertRaisesRegex(ValueError, "雷达"):
-            prepare_radar(b"incomplete")
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.zip"
+            bad.write_bytes(b"incomplete")
+            with self.assertRaisesRegex(ValueError, "雷达"):
+                prepare_radar(bad)
+            with self.assertRaisesRegex(ValueError, "文件头"):
+                read_radar(bad)
+
+    def test_resume_radar_download(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("prepare.urlopen") as get:
+            part = Path(tmp) / "sar.zip.part"
+            part.write_bytes(b"ab")
+            response = get.return_value.__enter__.return_value
+            response.status = 206
+            response.headers = {"Content-Range": "bytes 0-3/4"}
+            with self.assertRaisesRegex(ValueError, "字节区间"):
+                download_archive(RADAR_URL, part, 4)
+            response.headers = {"Content-Range": "bytes 2-3/4"}
+            response.read.side_effect = [b"cd", b""]
+            self.assertEqual(download_archive(RADAR_URL, part, 4).read_bytes(), b"abcd")
+            self.assertEqual(get.call_args.args[0].get_header("Range"), "bytes=2-")
+
+    def test_incomplete_flight_download(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("prepare.urlopen") as get:
+            part = Path(tmp) / "flight.zip.part"
+            response = get.return_value.__enter__.return_value
+            response.status = 206
+            response.headers.get.side_effect = ["bytes 0-3/4", "bytes 2-3/4"]
+            response.read.side_effect = [b"ab", IncompleteRead(b"c"), b"cd", b""]
+            self.assertEqual(download_archive(ZIP_URL, part, 4).read_bytes(), b"abcd")
+            self.assertEqual(get.call_args.args[0].get_header("Range"), "bytes=2-")
 
     @with_samples
     def test_navigation_and_projection(self):
@@ -169,16 +206,52 @@ class ImagingTest(unittest.TestCase):
         angle = -0.37-np.pi*(j+j**2*fs/(m*bw))
         self.assertAlmostEqual(rc[0, idx], 0.54/8*np.exp(1j*angle), places=6)
 
-    @with_samples
+    def test_yaw_offset(self):
+        pos = np.zeros((3, 3))
+        yaw = np.array([-np.pi/2, 0., np.pi/2])
+        expected = np.array([[.3, -.3, 0.], [0., 0., 0.], [-.3, -.3, 0.]])
+        np.testing.assert_allclose(yaw_offset(pos, yaw, .3), expected)
+        np.testing.assert_allclose(yaw_offset(pos, yaw+1.2, -.3), -expected)
+        np.testing.assert_array_equal(yaw_offset(pos, np.ones(3), .3), pos)
+
+    def test_windows_share_ground_grid(self):
+        count = np.arange(SWEEPS*2+1)
+        pos = np.column_stack((np.zeros(len(count)), -count*.005, np.full(len(count), 110.)))
+        _, a = survey_tracks(pos, count, .001)
+        _, b = survey_tracks(pos, count, .001, SWEEPS)
+        self.assertAlmostEqual(np.linalg.norm(b["full"][0]-a["full"][0]), 20.)
+        with self.assertRaisesRegex(ValueError, "扫频"):
+            survey_tracks(pos, count, .001, SWEEPS+1)
+        count[114] += 1
+        with self.assertRaisesRegex(ValueError, "扫频"):
+            survey_tracks(pos, count, .001)
+
+    @with_radar
+    def test_position_holdout(self):
+        meta, d = read_radar()
+        p, att, dt = scene_positions(d["pos"]), d["att"], meta["pri"]
+        coeff = calibrate(p[:BEFORE], att[:BEFORE], dt)
+        errors = []
+        for start in range(BEFORE, len(p)-SWEEPS, SWEEPS):
+            masked = p[start:start+SWEEPS].copy()
+            target = np.linalg.norm(masked[1501:2500], axis=1)
+            masked[1501:2500] = np.nan
+            paths = fill_gap(masked, att[start:start+SWEEPS], 1500, 2500, dt, coeff)
+            errors.append([1000*np.sqrt(np.mean((np.linalg.norm(x, axis=1)-target)**2))
+                           for x in paths.values()])
+        self.assertEqual(len(errors), 8)
+        np.testing.assert_allclose(np.median(errors, axis=0), [5.268, 3.246, 3.255, 1.349], atol=.001)
+
+    @with_radar
     def test_measured_aperture(self):
-        with np.load(DATA / "sweeps.npz") as d:
-            self.assertEqual(d["beat"].shape, (4000, 19880))
-            cnt = d["counts"]
-            self.assertEqual((cnt[0], cnt[-1]), (60007, 64007))
-            t, paths = survey_tracks(d["pos"], cnt, float(d["pri"]))
+        meta, d = read_radar()
+        self.assertEqual(d["data"].shape, (51200, 1, 19880))
+        self.assertEqual(d["att"].shape, d["pos"].shape)
+        cnt = d["counts"]
+        self.assertEqual((cnt[0], cnt[-1]), (60007, 111206))
+        self.assertTrue(np.all(np.diff(cnt) == 1))
+        for start in range(0, len(cnt)-SWEEPS, SWEEPS):
+            t, paths = survey_tracks(d["pos"], cnt, meta["pri"], start)
             self.assertAlmostEqual(t[-1], 3.999)
             for hz, stride in [("0.5", 2000), ("1", 1000), ("2.5", 400), ("5", 200)]:
                 np.testing.assert_allclose(paths[hz][::stride], paths["full"][::stride], atol=1e-9)
-            cnt[114] += 1
-            with self.assertRaisesRegex(ValueError, "扫频"):
-                survey_tracks(d["pos"], cnt, float(d["pri"]))

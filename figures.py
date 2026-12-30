@@ -7,9 +7,11 @@ from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
 from scipy.interpolate import CubicSpline
 
-from experiment import (BUILD, MIDDLE, METHODS, OUT, range_stats, scatterers,
+from experiment import (BUILD, MIDDLE, METHODS, OUT, SWEEPS, range_stats, scatterers, scene_positions,
                         survey_tracks, tracks, two_points)
-from gnss import DATA, solve
+from gap import BEFORE, CROSS_LENGTHS, SIDE, fill_gap
+from gnss import solve
+from prepare import read_radar
 from sar import BW, C, DR, K, R0, TIME, backproject, pulse_terms
 
 FIG = Path(__file__).resolve().parent / "report/figures"
@@ -167,10 +169,10 @@ def branches():
 def study_design():
     fig, axes = plt.subplots(1, 2, figsize=(6.25, 3.9))
     lanes = [
-        ("实测 GNSS 驱动的点目标仿真", "机载 GNSS 观测（5 Hz，120 s）", "GPS 伪距定位\n载波辅助定位",
-         "Galileo 参考航迹\n点目标仿真回波", "30 个孔径内配对比较", "峰值、峰位与双点分辨", BLUE),
-        ("实测雷达回波成像", "4 000 次扫频与同步位置（4 s）", "匀速直线航迹\n逐扫频位置",
-         "实测差频信号\n复距离像", "同一测区内比较", "峰值、图像熵与对比度", GREEN)]
+        ("实测回波与航迹重建", "同航次位置、姿态及雷达回波", "前段标定系数\n后段遮蔽位置",
+         "实测差频信号\n复距离像", "比较重建与完整航迹的成像结果", "斜距误差与幅度图误差", BLUE),
+        ("实测 GNSS 驱动的点目标仿真", "另一航次 GNSS 观测（5 Hz）", "GPS 伪距定位\n载波辅助定位",
+         "Galileo 参考航迹\n点目标仿真回波", "比较已知位置处的地物响应", "峰值、峰位与双点分辨", GREEN)]
     for ax, (title, source, paths, echo, scope, metrics, color) in zip(axes, lanes):
         ax.set(xlim=(0, 10), ylim=(0, 13))
         ax.axis("off")
@@ -187,7 +189,7 @@ def study_design():
             for start, end in [(10.4, 9.35), (7.35, 6.3)]:
                 ax.annotate("", (x, end), (x, start), arrowprops={"arrowstyle": "->", "lw": .9})
         block(5, 4.84, 9.6, 2.92, "", INK)
-        ax.text(5, 5.65, "反投影中的四种航迹组合", ha="center", va="center")
+        ax.text(5, 5.65, "反投影成像与运动补偿", ha="center", va="center")
         for x, name, c in [(2.7, "距离取样", ORANGE), (7.3, "相位校正", BLUE)]:
             block(x, 4.33, 4.1, 1.18, name, c)
         ax.annotate("", (5, 2.32), (5, 3.38), arrowprops={"arrowstyle": "->", "lw": .9})
@@ -417,27 +419,139 @@ def statistics():
 
 def compensation():
     sim = np.genfromtxt(OUT / "channels.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
-    real = np.genfromtxt(OUT / "airborne.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
-    fig, (a, b) = plt.subplots(1, 2, sharey=True, figsize=(6.25, 3.1), width_ratios=(1.8, 1))
+    real = np.genfromtxt(OUT / "radar_windows.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.25, 3.15))
     cases = [("gps", "spp", "gate", "仅距离门", ORANGE, "s", "--"),
              ("spp", "gps", "phase", "仅相位", BLUE, "o", "-"),
              ("gps", "gps", "full", "同时更新", INK, "^", ":")]
-    for i, (gate, phase, key, label, color, marker, style) in enumerate(cases):
+    for gate, phase, key, label, color, marker, style in cases:
         r = sim[(sim["gate"] == gate) & (sim["phase"] == phase)]
-        a.plot(r["center_s"], r["gain_db"], ls=style, c=color, marker=marker, ms=3, lw=1, label=label)
-        y = real["gain_db"][real["method"] == key].item()
-        b.vlines(i, 0, y, color=color, lw=1.3)
-        b.plot(i, y, color=color, marker=marker, ms=5)
-        b.text(i, y+.9, f"{y:.2f}", ha="center")
-    a.set(title="(a)  点目标仿真（以伪距为基准）", ylim=(-3, 18.5))
-    b.set(title="(b)  实测（以直线为基准）", xlim=(-.5, 2.5))
-    b.set_xticks(range(3), ["仅距离门", "仅相位", "同时更新"])
-    lines(a, "孔径中心时刻 / s", "相对峰值增益 / dB")
-    lines(b, "轨迹更新方式", "")
+        d = real[real["method"] == key]
+        for ax, x, y in [(a, r["center_s"], r["gain_db"]), (b, d["start_s"]+2, d["gain_db"])]:
+            ax.plot(x, y, ls=style, c=color, marker=marker, ms=3.5, lw=1, mfc="white", label=label)
+    a.set_title("(a)  点目标仿真（以伪距为基准）")
+    b.set_title("(b)  实测回波（以直线为基准）")
+    b.set_xticks([2, 10, 18, 26, 34, 42, 46])
     for ax in (a, b):
+        lines(ax, "孔径中心时刻 / s", "相对峰值增益 / dB")
         ax.axhline(0, c=INK, lw=.7, zorder=1)
-    a.legend(ncols=3, loc="center", bbox_to_anchor=(.5, .41), columnspacing=.85)
+    fig.legend(*a.get_legend_handles_labels(), ncols=3, loc="outside upper center")
     save(fig, "compensation")
+
+
+def position_record(d, dt):
+    t = (d["counts"]-d["counts"][0])*dt
+    pos = d["pos"].astype(float)-d["pos"][0]
+    fig, (a, b, c) = plt.subplots(3, 1, figsize=(6.25, 4.6), sharex=True)
+    a.plot(t, pos[:, 1], c=INK)
+    b.plot(t, pos[:, 0], label="第一水平轴", c=BLUE)
+    b.plot(t, pos[:, 2], label="高程", c=RED, ls="--")
+    b.legend(ncols=2, loc="upper left")
+    c.plot(t, np.degrees(np.unwrap(d["att"][:, 2].astype(float))), color=GREEN)
+    for ax, label in zip((a, b, c), ("第二水平轴 / m", "位移 / m", "天线航向 / (°)")):
+        lines(ax, "", label)
+        ax.axvspan(0, BEFORE*dt, fc=SKY, alpha=.14)
+        ax.axvspan(48, t[-1], fc=INK, alpha=.09)
+        ax.set_xticks(np.arange(0, 49, 4))
+        ax.set_xlim(0, 51.2)
+    a.text(8, -205, "标定段", color=BLUE, ha="center")
+    a.text(32, -45, "检验段", ha="center")
+    c.set_xlabel("相对时间 / s")
+    save(fig, "pos_record")
+
+
+GAP_STYLES = [("linear", "直线插值", PURPLE, "-.", "D"), ("spline", "三次样条", ORANGE, "--", "s"),
+              ("hermite", "双端速度约束", GREEN, ":", "^"), ("assisted", "姿态辅助", BLUE, "-", "o")]
+
+
+def gap_paths(d, dt):
+    p = scene_positions(d["pos"])[BEFORE:BEFORE+SWEEPS]
+    att = d["att"][BEFORE:BEFORE+SWEEPS]
+    coeff = np.loadtxt(OUT / "calibration.csv", skiprows=1, delimiter=",")
+    t = (np.arange(SWEEPS)+BEFORE)*dt
+    r = np.linalg.norm(p, axis=1)
+    fig, (a, b) = plt.subplots(2, 1, figsize=(6.22, 4), sharex=True)
+    errors, axes = plt.subplots(2, 1, figsize=(6.22, 4.05))
+    for i, width in enumerate(CROSS_LENGTHS):
+        lo, hi = (SWEEPS-width)//2, (SWEEPS+width)//2
+        masked = p.copy()
+        masked[lo+1:hi] = np.nan
+        estimates = fill_gap(masked, att, lo, hi, dt, coeff)
+        z = slice(lo, hi+1)
+        ax = axes[i]
+        ax.axhline(0, color=INK, lw=.8)
+        for key, label, color, style, _ in GAP_STYLES:
+            dr = np.linalg.norm(estimates[key], axis=1)-r[lo+1:hi]
+            ax.plot(t[z], np.r_[0, dr, 0]*1000, color=color, ls=style, label=label)
+        ax.set_title(f"({chr(97+i)})  位置缺口 {width*dt:.0f} s")
+        lines(ax, "相对时间 / s", "斜距误差 / mm")
+        if i == 0:
+            u = (np.arange(len(p))-lo)/(hi-lo)
+            chord = np.linalg.norm(p[lo]+u[:, None]*(p[hi]-p[lo]), axis=1)
+            view = slice(lo-150, hi+151)
+            a.plot(t[view], (np.linalg.norm(masked[view], axis=1)-chord[view])*1000,
+                   color=INK, label="段外位置")
+            a.plot(t[z], (r[z]-chord[z])*1000, color=RED, ls="--", label="留出位置")
+            for key, label, color, style, _ in GAP_STYLES[2:]:
+                y = np.linalg.norm(estimates[key], axis=1)-chord[lo+1:hi]
+                a.plot(t[z], np.r_[0, y, 0]*1000, c=color, ls=style, label=label)
+            a.scatter(t[[lo, hi]], [0, 0], s=30, fc="white", ec=INK, zorder=5)
+            a.legend(ncols=4, loc="lower center", bbox_to_anchor=(.5, 1))
+            delta = estimates["assisted"]-estimates["hermite"]
+            for j, (name, color, ls) in enumerate([("径向", BLUE, "-"), ("切向", RED, "--"),
+                                                   ("高程", GREEN, "-.")]):
+                b.plot(t[z], np.r_[0, delta[:, j], 0]*1000, c=color, ls=ls, label=name)
+            b.legend(ncols=3, loc="lower center", bbox_to_anchor=(.5, 1))
+            for panel in (a, b):
+                for edge in (lo, hi):
+                    panel.axvline(t[edge], color=INK, lw=.7, ls="--")
+                panel.axvspan(t[lo-SIDE], t[lo], fc=SKY, alpha=.22)
+                panel.axvspan(t[hi], t[hi+SIDE], fc=SKY, alpha=.22)
+                panel.set_xlim(t[lo-150], t[hi+150])
+            lines(a, "", "相对直线斜距差 / mm")
+            lines(b, "相对时间 / s", "姿态修正量 / mm")
+    errors.legend(*axes[0].get_legend_handles_labels(), ncols=4, loc="outside upper center")
+    save(fig, "gap_model")
+    save(errors, "gap_range")
+
+
+def gap_figures():
+    with np.load(BUILD / "gap.npz") as d:
+        peak = abs(d["full"]).max()
+        save(panels(d, ["full", "linear1000", "spline1000", "assisted1000"],
+                    ["完整位置", "直线插值", "三次样条", "姿态辅助"],
+                    (2, 2), (6.22, 5.73), peak, -38, measured=True), "gap_image")
+        keys = ["spline1000", "assisted1000", "spline2000", "assisted2000"]
+        diff = {k: abs(abs(d[k])-abs(d["full"])) for k in keys}
+        diff.update(x=d["x"], y=d["y"])
+        fig = panels(diff, keys, ["三次样条，1 s", "姿态辅助，1 s", "三次样条，2 s", "姿态辅助，2 s"],
+                     (2, 2), (6.22, 5.73), peak, -48, measured=True)
+        fig.axes[-1].set_ylabel("相对幅度差 / dB")
+        save(fig, "gap_difference")
+
+    rows = np.genfromtxt(OUT / "gaps.csv", delimiter=",", names=True, dtype=None, encoding="utf-8")
+    widths = np.unique(rows["gap_ms"])
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.22, 3.12))
+    detail, axes = plt.subplots(2, 1, sharex=True, figsize=(6.22, 4))
+    for key, label, color, style, marker in GAP_STYLES:
+        m = rows[rows["method"] == key]
+        trial = m[m["gap_ms"] == 1000]
+        for ax, pair, col in [(a, axes[0], "range_mm"), (b, axes[1], "image_pct")]:
+            y = [np.median(m[col][m["gap_ms"] == w]) for w in widths]
+            for panel, xs, ys in [(ax, widths/1000, y), (pair, trial["start_s"]+2, trial[col])]:
+                panel.plot(xs, ys, label=label, c=color, ls=style, marker=marker, ms=4.5, mfc="white")
+    for ax, pair, name in zip((a, b), axes, ["斜距均方根误差 / mm", "幅度图误差 / %"]):
+        ax.set_yscale("log")
+        ax.set_xticks(widths/1000, ["0.25", "0.5", "1", "1.5", "2"])
+        lines(ax, "位置缺口长度 / s", name)
+        lines(pair, "", name)
+    axes[1].set_xticks(np.arange(18, 47, 4))
+    axes[1].set_xlabel("孔径中心时刻 / s")
+    for f in (fig, detail):
+        f.legend(*f.axes[0].get_legend_handles_labels(), ncols=4, loc="outside upper center")
+    save(fig, "gap_length")
+    save(detail, "gap_windows")
+
 
 
 def boat_figures():
@@ -478,8 +592,11 @@ def boat_figures():
 
 
 def airborne_figures():
-    with np.load(DATA / "sweeps.npz") as d:
-        t, pos = survey_tracks(d["pos"], d["counts"], float(d["pri"]))
+    meta, d = read_radar()
+    position_record(d, meta["pri"])
+    gap_paths(d, meta["pri"])
+    gap_figures()
+    t, pos = survey_tracks(d["pos"], d["counts"], meta["pri"])
     fig, (a, b) = plt.subplots(2, 1, figsize=(6.22, 3.6), sharex=True)
     for key, name, c, ls in [("line", "匀速直线", PURPLE, "-."), ("1", "1 Hz", ORANGE, "--"),
                              ("2.5", "2.5 Hz", BLUE, "-")]:
@@ -494,15 +611,15 @@ def airborne_figures():
 
     with np.load(BUILD / "airborne.npz") as d:
         peak = abs(d["full"]).max()
-        save(panels(d, ["line", "1", "2.5", "full"],
-                    ["匀速直线", "1 Hz 位置节点", "2.5 Hz 位置节点", "逐扫频位置"],
-                    (2, 2), (6.22, 5.73), peak, -38, measured=True), "airborne")
+        save(panels(d, ["line", "full"], ["匀速直线", "同步位置"],
+                    (1, 2), (6.22, 3.03), peak, -38, measured=True), "observed")
+        save(panels(d, ["1", "2.5"], ["1 Hz 位置节点", "2.5 Hz 位置节点"],
+                    (1, 2), (6.22, 3.03), peak, -38, measured=True), "airborne")
         save(panels(d, ["gate", "phase"], ["仅更新距离门", "仅更新相位"],
                     (1, 2), (6.22, 3.08), peak, -38, measured=True), "measured_channels")
 
 
 def draw(solution):
-    setup()
     study_design()
     sensitivity()
     geometry()
@@ -513,9 +630,9 @@ def draw(solution):
     point_figures()
     statistics()
     compensation()
-    boat_figures()
     airborne_figures()
 
 
 if __name__ == "__main__":
+    setup()
     draw(solve())

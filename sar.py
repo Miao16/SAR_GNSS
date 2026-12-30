@@ -44,7 +44,7 @@ def fmcw_profiles(beat, fs, bw):
     """实测差频信号。保留覆盖成像区的距离门，四倍补零减小插值误差。"""
     m = beat.shape[1]
     dr = C/(8*bw)
-    j = np.arange(int(1100/dr), int(1230/dr))
+    j = np.arange(int(990/dr), int(1230/dr))
     f = fs*j/(4*m)
     # 相位基准移到扫频中心，同时校正残余视频相位。
     phasor = np.exp(-1j*np.pi*(j/4 + f**2*m/(fs*bw))).astype("complex64")
