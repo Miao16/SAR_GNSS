@@ -4,18 +4,18 @@ import numpy as np
 
 from autofocus import GRID, cuts, estimate, half_energy, metrics, modes, objective, strips
 from experiment import MIDDLE, PAIR, centered, chord_departure, interpolants, local_axes
-from gnss import C, DATA, L1, solve, velocity
+from gnss import C, L1, solve, velocity
 from run import pair_score
 from sar import backproject, compress, oversample, simulate
 
 
 class InterpolationTest(unittest.TestCase):
     def test_midpoint_from_endpoint_velocities(self):
-        sol = {"t": np.arange(5)*.4, "gps": np.array([[6e6, i, 0.] for i in range(5)]),
-               "gps_v": np.array([[0., 2.5, i] for i in range(5)])}
+        pos = np.array([[6e6, i, 0.] for i in range(5)])
+        vel = np.array([[0., 2.5, i] for i in range(5)])
         # 航向沿 y 轴，横航向为 z 轴。横向速度增量为 1 m/s。
         expected = .4/8*480/np.hypot(480, 150)
-        np.testing.assert_allclose(chord_departure(sol["t"], sol["gps"], sol["gps_v"]), expected)
+        np.testing.assert_allclose(chord_departure(np.arange(5)*.4, pos, vel), expected)
 
     def test_doppler_with_satellite_motion_and_clock_drift(self):
         t = np.arange(5)*0.4
@@ -42,7 +42,6 @@ class InterpolationTest(unittest.TestCase):
         self.assertAlmostEqual(paths["velocity"](0.5)[2]+p[:, 2].mean(), 0.125)
         self.assertAlmostEqual(paths["linear"](0.5)[2]+p[:, 2].mean(), 0.5)
 
-    @unittest.skipUnless((DATA/"flight.obs").exists(), "需要 GNSS 样本")
     def test_real_intermediate_epochs(self):
         ref, sparse = solve(), solve(stride=2)
         np.testing.assert_array_equal(sparse["t"], ref["t"][::2])
@@ -57,7 +56,6 @@ class InterpolationTest(unittest.TestCase):
 
         self.assertLess(rms(paths["velocity"]), rms(paths["linear"]))
 
-    @unittest.skipUnless((DATA/"flight.obs").exists(), "需要 GNSS 样本")
     def test_crossed_trajectories_on_same_echo(self):
         ref = solve()
         axes = local_axes(ref["gal"])

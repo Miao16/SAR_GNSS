@@ -9,14 +9,14 @@ from matplotlib.patches import Rectangle
 
 from autofocus import GRID
 from experiment import (BUILD, CENTER, MIDDLE, OUT, centered, chord_departure, interpolants, local_axes,
-                        range_stats, scatterers, two_points)
+                        range_stats, two_points)
 from gnss import solve
 from prepare import read_radar
 from sar import BW, C, K, TIME
 
 FIG = Path(__file__).resolve().parent / "report/figures"
 INK, ORANGE, SKY, GREEN = "#000000", "#E69F00", "#56B4E9", "#009E73"
-YELLOW, BLUE, RED, PURPLE = "#F0E442", "#0072B2", "#D55E00", "#CC79A7"
+YELLOW, BLUE, RED = "#F0E442", "#0072B2", "#D55E00"
 AMPLITUDE = LinearSegmentedColormap.from_list(
     "amplitude", [(0, INK), (.44, BLUE), (.76, SKY), (1, YELLOW)])
 CURVES = (("linear", "直线插值", ORANGE, "--"), ("spline", "三次样条", GREEN, "-."),
@@ -61,23 +61,6 @@ def lines(ax, xlabel, ylabel):
 
 def db(y, ref):
     return 20*np.log10(np.maximum(abs(y)/ref, 1e-6))
-
-
-def panels(data, keys, names, shape, size, ref, floor, *, measured=False):
-    fig, axs = plt.subplots(*shape, figsize=size, sharex=True, sharey=True, squeeze=False)
-    x, y = data["x"], data["y"]
-    dx, dy = np.diff(x)[0]/2, np.diff(y)[0]/2
-    for i, (ax, key, name) in enumerate(zip(axs.flat, keys, names)):
-        im = ax.imshow(db(data[key], ref), extent=[x[0]-dx, x[-1]+dx, y[0]-dy, y[-1]+dy],
-                       aspect="equal" if measured else "auto", origin="lower", interpolation="nearest",
-                       vmin=floor, vmax=0, cmap=AMPLITUDE)
-        ax.set_title(f"({chr(97+i)})  {name}", pad=5)
-        if i % shape[1] == 0:
-            ax.set_ylabel("切向 / m" if measured else "横向 / m")
-        if i >= (shape[0]-1)*shape[1]:
-            ax.set_xlabel("地面径向 / m" if measured else "沿航向 / m")
-    fig.colorbar(im, ax=axs, pad=.02, aspect=28, label="相对幅度 / dB")
-    return fig
 
 
 def sensitivity():
@@ -148,43 +131,6 @@ def aperture():
     b.legend(loc="upper right")
     lines(b, "沿航向 / m", "归一化幅度 / dB")
     save(fig, "aperture")
-
-
-def boat_figures():
-    boat = np.load(BUILD / "boat.npz")
-    fig, (a, b) = plt.subplots(1, 2, figsize=(6.25, 2.6), width_ratios=[1.05, 1.2])
-    pts = scatterers()
-    a.scatter([x for x, _, _ in pts], [y for _, y, _ in pts],
-              s=[38*abs(z)**2 for _, _, z in pts], color=BLUE, edgecolor=INK, lw=.5)
-    lines(a, "沿航向 / m", "横向 / m")
-    a.set(xlim=(-12, 12), ylim=(-4, 4), title="(a)  合成船舶散射点")
-    b.plot(boat["coarse"], boat["cost"], "o-", color=BLUE, ms=3)
-    b.scatter(boat["speed"], boat["fine_cost"].min(), s=28, color=RED, zorder=3)
-    b.axvline(boat["truth"], color=INK, ls=":", lw=1)
-    b.annotate(f"{boat['speed']:.2f} m/s", xy=(boat["speed"], boat["fine_cost"].min()),
-               xytext=(3.13, 6.38), arrowprops={"arrowstyle": "->", "lw": .7})
-    lines(b, "假设速度 / (m/s)", "图像熵 / nat")
-    b.set_title("(b)  粗搜索与精搜索最优点")
-    save(fig, "velocity")
-
-    save(panels(boat, ["static", "estimated", "reference"],
-                ["仅补偿平台运动", "加入估计船速", "参考轨迹与设定船速"],
-                (3, 1), (6.25, 5.25), abs(boat["reference"]).max(), -32), "boat")
-    a = np.load(BUILD / "cross.npz")
-    save(panels(a, ["wrong", "right"], ["仅估计沿航向速度", "使用已知二维速度"],
-                (2, 1), (6.25, 3.6), abs(a["right"]).max(), -32), "cross")
-
-    data = np.loadtxt(OUT / "boats.csv", skiprows=1, delimiter=",")
-    fig, (a, b) = plt.subplots(2, 1, sharex=True, figsize=(6.25, 3.6))
-    a.axhline(0, color=INK, ls="--", lw=.9)
-    a.plot(data[:, 0], data[:, 2]-data[:, 1], "o-", ms=3, c=BLUE)
-    lines(a, "", "速度误差 / (m/s)")
-    for j, name, color, style in ((3, "静止假设", RED, "-"), (4, "估计船速", GREEN, "-"),
-                                  (6, "参考解", INK, "--")):
-        b.plot(data[:, 0], data[:, j], color=color, label=name, ls=style)
-    b.legend(ncols=3, loc="center")
-    lines(b, "孔径中心时刻 / s", "图像熵 / nat")
-    save(fig, "speeds")
 
 
 def data(name):
@@ -307,7 +253,7 @@ def phasors(sol, paths, axes):
     ideal = centered(interpolants(sol, axes, "gal")["spline"], MIDDLE)
     fig, (a, b) = plt.subplots(1, 2, figsize=(6.23, 2.78))
     for key, name, col, style in CURVES:
-        _, residual, eta = range_stats(centered(paths[key], MIDDLE), ideal)
+        residual, eta = range_stats(centered(paths[key], MIDDLE), ideal)
         a.plot(TIME+MIDDLE, residual*1e3, style, lw=1.4, color=col, label=name)
         z = np.r_[0, np.exp(1j*K*residual).cumsum()]/len(TIME)
         b.plot(z.real, z.imag, style, color=col)
@@ -405,23 +351,6 @@ def prediction():
     save(fig, "prediction")
 
 
-def gnss_figures(sol):
-    axes = local_axes(sol["gal"])
-    paths = interpolants(solve(stride=2), axes)
-    double_points()
-    design()
-    geometry()
-    aperture()
-    sensitivity()
-    between_nodes(sol, paths)
-    navigation(sol)
-    time_scale()
-    midpoint()
-    phasors(sol, paths, axes)
-    double_profiles()
-    prediction()
-
-
 def spatial_split():
     fig, ax = plt.subplots(figsize=(6.22, 2.02))
     ax.set(xlim=(-.25, 16.25), ylim=(-.4, 5.5))
@@ -466,12 +395,17 @@ def real_images():
     with np.load(BUILD/"image40.npz") as z:
         x = (GRID >= -17) & (GRID < 17)
         y = (GRID >= -27) & (GRID < 7)
-        region = {k: z[k][np.ix_(y, x)] for k in ("spline", "focused")}
-        ref = max(abs(a).max() for a in region.values())
-        region.update(x=GRID[x], y=GRID[y])
-        fig = panels(region, ("spline", "focused"), ("三次样条", "样条与自聚焦"),
-                     (1, 2), (6.23, 3.19), ref, -32, measured=True)
-        save(fig, "detail")
+        pair = [z[k][np.ix_(y, x)] for k in ("spline", "focused")]
+    ref = max(abs(a).max() for a in pair)
+    fig, axes = plt.subplots(1, 2, figsize=(6.23, 3.19), sharex=True, sharey=True)
+    for ax, image, title in zip(axes, pair, ("(a)  三次样条", "(b)  样条与自聚焦")):
+        im = ax.imshow(db(image, ref), extent=(-17, 17, -27, 7), origin="lower",
+                       interpolation="nearest", cmap=AMPLITUDE, vmin=-32, vmax=0)
+        ax.set_title(title, pad=5)
+        ax.set_xlabel("地面径向 / m")
+    axes[0].set_ylabel("切向 / m")
+    fig.colorbar(im, ax=axes, pad=.02, aspect=28, label="相对幅度 / dB")
+    save(fig, "detail")
 
 
 def column_plots():
@@ -514,16 +448,25 @@ def paired_results():
     save(fig, "changes")
 
 
-def radar_figures():
+def draw(sol):
+    axes = local_axes(sol["gal"])
+    paths = interpolants(solve(stride=2), axes)
+    double_points()
+    design()
+    geometry()
+    aperture()
+    sensitivity()
+    between_nodes(sol, paths)
+    navigation(sol)
+    time_scale()
+    midpoint()
+    phasors(sol, paths, axes)
+    double_profiles()
+    prediction()
     spatial_split()
     real_images()
     column_plots()
     paired_results()
-
-
-def draw(sol):
-    gnss_figures(sol)
-    radar_figures()
 
 
 if __name__ == "__main__":

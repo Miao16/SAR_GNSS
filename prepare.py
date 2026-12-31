@@ -1,102 +1,19 @@
-"""从公开产品提取定位样本和同步实测雷达记录。"""
+"""下载、校验和读取同步雷达数据。"""
 import json
-from hashlib import file_digest, sha256
+from hashlib import file_digest
 from http.client import IncompleteRead
-from io import BytesIO
-from itertools import islice
-from pathlib import Path
 from shutil import copyfileobj
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 import numpy as np
 
+from gnss import DATA
+
 RADAR_URL = "https://hforsten.com/sar.safetensors.zip"
 RADAR_HASH = "2fbcb399eb87ce27a081d481ca21cc37aa7306074044d27a60f14130d9d1d624"
 RADAR_BYTES = 710662509
-DATA = Path(__file__).resolve().parent / "data"
 RADAR = DATA / "sar.safetensors"
-ZIP_URL = "https://zenodo.org/records/18981905/files/6.Example.zip?download=1"
-ZIP_HASH = "b65d5c0a64182a3900b96047353c94dd2facbb5a89253510b1a2c36fc6fb2212"
-ZIP_BYTES = 34497134
-
-
-def seconds(hms):
-    h, m, s = map(float, hms)
-    return 3600*h + 60*m + s
-
-
-def prepare_flight(raw):
-    if sha256(raw).hexdigest() != ZIP_HASH:
-        raise ValueError("PPPH-UAV 压缩包与公开版本不符")
-    z = ZipFile(BytesIO(raw))
-
-    def lines(suffix):
-        name, = [n for n in z.namelist() if n.endswith(suffix)]
-        with z.open(name) as f:
-            for line in f:
-                yield line.decode("latin-1").rstrip()
-
-    obs = lines(".obs")
-    header = []
-    for line in obs:
-        label = line[60:].strip()
-        if label == "END OF HEADER":
-            break
-        if label in ("COMMENT", "GLONASS SLOT / FRQ #", "GLONASS COD/PHS/BIS"):
-            continue
-        if label.startswith("SYS /") and line[0] not in "GE":
-            continue
-        if label in ("TIME OF FIRST OBS", "TIME OF LAST OBS"):
-            m = 42 if "FIRST" in label else 44
-            line = f"  2022    11     5     9    {m}   29.9910000     GPS         {label}"
-        header.append(line)
-    header += [f"{'GPS/Galileo subset of FLY_0098.obs':60}COMMENT", f"{'':60}END OF HEADER"]
-    epochs, ids = [], set()
-    for epoch in obs:
-        fields = epoch.split()
-        t = seconds(fields[4:7])
-        if t > 35070:
-            break
-        rows = [r for r in islice(obs, int(fields[8])) if r[0] in "GE"]
-        if t >= 34949.99:
-            epochs.extend([epoch[:32] + f"{len(rows):3}", *rows])
-            ids.update(r[:3] for r in rows)
-    ids = sorted(ids)
-    (DATA / "flight.obs").write_text("\n".join(header + epochs) + "\n", encoding="ascii", newline="\n")
-
-    orbit, clock, bias = {}, {}, {}
-    for line in lines(".SP3"):
-        if line.startswith("*"):
-            t = seconds(line.split()[4:7])
-        elif line[0:1] == "P" and line[1:4] in ids and 33000 <= t <= 36900:
-            orbit.setdefault(t, {})[line[1:4]] = np.array(line.split()[1:4], float)*1000
-    for line in lines(".CLK"):
-        if line.startswith("AS ") and line[3:6] in ids:
-            f = line.split()
-            t = seconds(f[5:8])
-            if 34890 <= t <= 35130:
-                clock.setdefault(t, {})[f[1]] = float(f[9])
-    for line in lines(".BIA"):
-        if line.startswith(" OSB "):
-            f = line.split()
-            if f[2] in ids and f[3] in ("C1C", "C2X"):
-                bias[f[2], f[3]] = float(f[7])*1e-9
-    # G16 无 C2X，Galileo 用于运动对照，均不参与双频伪距解。
-    osb = [[bias.get((s, key), np.nan) for key in ("C1C", "C2X")] for s in ids]
-    np.savez(DATA / "code.npz", ids=ids, orbit_t=list(orbit), clock_t=list(clock),
-             xyz=[[row[s] for s in ids] for row in orbit.values()],
-             dt=[[row[s] for s in ids] for row in clock.values()], osb=osb)
-
-    stamps = {f[0]: float(f[1])-518400 for f in (r.split(",") for r in
-              islice(lines("input_example.csv"), 1, None))}
-    rows = ["image,gps_s,lon_deg,lat_deg,h_m"]
-    for line in lines("output.txt"):
-        name, lon, lat, h, *_ = line.split(",")
-        t = stamps[name]
-        if 34950 <= t <= 35070:
-            rows.append(f"{name},{t:.6f},{lon},{lat},{h}")
-    (DATA / "photo.csv").write_text("\n".join(rows) + "\n", encoding="ascii", newline="\n")
 
 
 def download_archive(url, archive, size):
@@ -125,14 +42,21 @@ def download_archive(url, archive, size):
     raise OSError(f"{archive.name} 尚未传完，重新运行可续传")
 
 
-def prepare_radar(archive):
+def prepare_radar():
+    if RADAR.is_file():
+        return
+    print("下载实测回波（约 711 MB）", flush=True)
+    archive = download_archive(RADAR_URL, RADAR.with_suffix(".zip.part"), RADAR_BYTES)
     with archive.open("rb") as f:
-        if file_digest(f, "sha256").hexdigest() != RADAR_HASH:
-            raise ValueError("无人机雷达压缩包校验失败")
+        digest = file_digest(f, "sha256").hexdigest()
+    if digest != RADAR_HASH:
+        archive.unlink()
+        raise ValueError("雷达压缩包校验失败，请重新运行以下载")
     temp = RADAR.with_suffix(".part")
     with ZipFile(archive) as z, z.open(RADAR.name) as source, temp.open("wb") as out:
         copyfileobj(source, out, 1024**2)
     temp.replace(RADAR)
+    archive.unlink()
 
 
 def read_radar(path=RADAR):
@@ -161,13 +85,5 @@ def read_radar(path=RADAR):
 
 
 if __name__ == "__main__":
-    DATA.mkdir(exist_ok=True)
-    if not all((DATA / name).is_file() for name in ("flight.obs", "photo.csv", "code.npz")):
-        archive = download_archive(ZIP_URL, DATA / "flight.zip.part", ZIP_BYTES)
-        prepare_flight(archive.read_bytes())
-        archive.unlink()
-    if not RADAR.exists():
-        archive = download_archive(RADAR_URL, DATA / "sar.zip.part", RADAR_BYTES)
-        prepare_radar(archive)
-        archive.unlink()
+    prepare_radar()
     read_radar()

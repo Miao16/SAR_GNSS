@@ -1,1 +1,4 @@
 data/SHA256SUMS text eol=lf
+data/flight.obs -text -diff
+data/photo.csv text eol=lf
+data/code.npz binary

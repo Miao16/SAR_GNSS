@@ -18,7 +18,7 @@ def chirp(t):
     return np.where(abs(t) <= PULSE/2, np.exp(1j*np.pi*(BW/PULSE)*t**2), 0)
 
 
-def simulate(pos, targets, speed=0, seed=42):
+def simulate(pos, targets, *, seed=42):
     """每行目标为 (沿航向位置, 横向位置, 复振幅)。"""
     rng = np.random.default_rng(seed)
     raw = (rng.standard_normal((2, len(TIME), 512))*0.05/np.sqrt(2))
@@ -26,7 +26,7 @@ def simulate(pos, targets, speed=0, seed=42):
     fast = np.arange(raw.shape[1])/FS
     px, py, pz = pos.T
     for x, y, amp in targets:
-        r = np.sqrt((px-x-speed*TIME)**2 + (py-y)**2 + pz**2) - R0
+        r = np.sqrt((px-x)**2 + (py-y)**2 + pz**2) - R0
         raw += (amp*np.exp(-1j*K*r))[:, None]*chirp(fast-2*r[:, None]/C)
     return raw.astype("complex64")
 
@@ -101,9 +101,3 @@ def entropy(image):
 def contrast(image):
     power = np.abs(image)**2
     return power.std()/power.mean()
-
-
-def moving_image(rc, pos, x, y, speed):
-    track = pos.copy()
-    track[:, 0] -= speed*TIME
-    return backproject(rc, track, x, y)

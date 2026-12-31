@@ -1,15 +1,18 @@
-"""复现数值表和作图所需中间量。"""
+"""无人机 GNSS 双点仿真与实测 SAR 自聚焦。"""
 import csv
+import os
+
+if __name__ == "__main__":
+    os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
 
 import numpy as np
 from scipy.signal import find_peaks
 
 from autofocus import N, cuts, measured_aperture
-from experiment import (BUILD, CENTER, MIDDLE, OUT, PAIR, boat_case, centered, estimate_speed,
-                        interpolants, local_axes, range_stats, scatterers, tracks)
+from experiment import BUILD, CENTER, MIDDLE, OUT, PAIR, centered, interpolants, local_axes, range_stats
 from gnss import solve
-from prepare import read_radar
-from sar import T, TIME, backproject, compress, contrast, entropy, moving_image, oversample, simulate
+from prepare import prepare_radar, read_radar
+from sar import T, backproject, compress, oversample, simulate
 
 CENTERS = range(T//2, 120, T)
 
@@ -20,19 +23,6 @@ def table(name, header, rows):
         w.writerow(header.split())
         for row in rows:
             w.writerow([f"{v:.9f}" if isinstance(v, (float, np.floating)) else v for v in row])
-
-
-def mainlobe(x, cut):
-    peak = cut.argmax()
-    minima = find_peaks(-cut)[0]
-    left, right = minima[minima < peak][-1], minima[minima > peak][0]
-    main = cut[left:right+1]
-    side = np.r_[cut[:left], cut[right+1:]]
-    half = cut[peak]**2/2
-    lo = np.interp(half, cut[left:peak+1]**2, x[left:peak+1])
-    hi = np.interp(half, cut[right:peak-1:-1]**2, x[right:peak-1:-1])
-    width = hi-lo
-    return width, 20*np.log10(side.max()/main.max()), 10*np.log10((side@side)/(main@main))
 
 
 def pair_score(x, cut):
@@ -78,8 +68,8 @@ def pair_experiment(sol):
     paths, reference = localization(sol)
     scores, profiles, crossed = [], [], []
     x = np.arange(-1800, 1801)/100
+    print("双点仿真，30 个孔径", flush=True)
     for mid in CENTERS:
-        print(f"双点成像  {mid} s", flush=True)
         for name in ("spline", "linear", "velocity"):
             truth = centered(reference[name], mid)
             rc = oversample(compress(simulate(truth, PAIR, seed=mid)))
@@ -89,12 +79,13 @@ def pair_experiment(sol):
             for hz in ((1, 2.5, 5) if name == "spline" else (2.5,)):
                 for method, path in paths[hz].items():
                     pos = centered(path, mid)
-                    _, residual, eta = range_stats(pos, truth)
+                    residual, eta = range_stats(pos, truth)
                     cut = abs(backproject(rc, pos, x, 0.))
                     scores.append([mid, name, hz, method, 1000*residual.std(), eta,
                                    *pair_score(x, cut), 20*np.log10(cut.max()/scale)])
                     if hz == 2.5 and name == "spline":
                         profiles.append(cut[abs(x) <= 1.5]/scale)
+            # 只在主参考航迹下交叉替换取样和校相航迹。
             if name != "spline":
                 continue
             positions = {key: centered(f, mid) for key, f in paths[2.5].items()}
@@ -129,62 +120,13 @@ def radar_experiment():
     table("phase", "time_s single_rad focused_rad", corrections)
 
 
-def boats(sol):
-    rows = []
-    for mid in CENTERS:
-        a = boat_case(sol, mid)
-        if mid == MIDDLE:
-            np.savez(BUILD / "boat.npz", **a)
-        rows.append([mid, a["truth"], a["speed"], entropy(a["static"]), entropy(a["estimated"]),
-                     entropy(a["known"]), entropy(a["reference"]),
-                     contrast(a["static"]), contrast(a["estimated"])])
-    table("boats", "center_s true_ms estimated_ms H_static H_est H_known H_ref C_static C_est", rows)
-
-
-def speed_check(sol):
-    rows = []
-    for v in (-1.37, 0., 0.43, 1.37, 2.73, 3.84, 4.92):
-        a = boat_case(sol, MIDDLE, v)
-        rows.append([v, a["speed"], a["speed"]-v, entropy(a["static"]), entropy(a["estimated"])])
-    table("speeds", "true_ms estimated_ms error_ms H_static H_est", rows)
-
-
-def cross_motion(sol):
-    p = tracks(sol, MIDDLE)
-    # 保持同一组散射点、噪声和沿航向速度，另加未建模的横向速度。
-    across = 0.25*TIME
-    ref = p["gal"].copy()
-    ref[:, 1] -= across
-    rc = oversample(compress(simulate(ref, scatterers(), 2.73, seed=MIDDLE+100)))
-    v = estimate_speed(rc, p["gps"])[0]
-    x, y = np.linspace(-27, 27, 676), np.linspace(-5, 5, 81)
-    wrong = moving_image(rc, p["gps"], x, y[:, None], v)
-    corrected = p["gps"].copy()
-    corrected[:, 1] -= across
-    right = moving_image(rc, corrected, x, y[:, None], 2.73)
-    np.savez(BUILD / "cross.npz", x=x, y=y, wrong=wrong, right=right, speed=v)
-    table("cross", "model vx_ms vy_ms entropy centroid_m",
-          [[key, vx, vy, entropy(im), (abs(im)**2*x).sum()/(abs(im)**2).sum()]
-           for key, vx, vy, im in (("along", v, 0., wrong), ("both", 2.73, 0.25, right))])
-
-
 if __name__ == "__main__":
-    from argparse import ArgumentParser
-    from figures import boat_figures, draw, setup
+    from figures import draw, setup
 
-    parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--ship", action="store_true", help="单独运行早期的运动目标仿真")
-    args = parser.parse_args()
-    OUT.mkdir(exist_ok=True)
-    BUILD.mkdir(exist_ok=True)
     setup()
-    s = solve()
-    if args.ship:
-        cross_motion(s)
-        speed_check(s)
-        boats(s)
-        boat_figures()
-    else:
-        pair_experiment(s)
-        radar_experiment()
-        draw(s)
+    prepare_radar()
+    OUT.mkdir(exist_ok=True)
+    sol = solve()
+    pair_experiment(sol)
+    radar_experiment()
+    draw(sol)

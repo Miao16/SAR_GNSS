@@ -139,7 +139,7 @@ def solve(data=DATA, stride=1):
     p1c, p2c = p1-C*bias[:, 0], p2-C*bias[:, 1]
     code = (L1**2*p1c-L2**2*p2c)/(L1**2-L2**2) + corr
     phase = C/L1*l1 + corr
-    spp, b, rms = zip(*(fix(r[gps], y[gps], w[gps], approx) for r, y, w in zip(sat, code, sin_el)))
+    spp, b, _ = zip(*(fix(r[gps], y[gps], w[gps], approx) for r, y, w in zip(sat, code, sin_el)))
     t = rx - np.array(b)/C
     spp = np.array(spp)
     gps_pos, gr = tdcp(sat[:, gps], phase[:, gps], sin_el[:, gps], spp[0])
@@ -147,11 +147,9 @@ def solve(data=DATA, stride=1):
     photo_t, photo = photo_positions(data / "photo.csv")
     # 相位差包含视线方向变化，初始坐标用首两次曝光的位置外推。
     start = photo[0] + (t[0]-photo_t[0])*(photo[1]-photo[0])/(photo_t[1]-photo_t[0])
-    gal_pos, er = tdcp(sat[:, gal], phase[:, gal], sin_el[:, gal], start)
+    gal_pos, _ = tdcp(sat[:, gal], phase[:, gal], sin_el[:, gal], start)
     gal_pos += photo[0]-CubicSpline(t, gal_pos)(photo_t[0])
     vg = velocity(t, gps_pos, sat[:, gps], d1[:, gps], corr[:, gps], sin_el[:, gps])
     ve = velocity(t, gal_pos, sat[:, gal], d1[:, gal], corr[:, gal], sin_el[:, gal])
-    return dict(t=t, spp=spp, gps=gps_pos, gal=gal_pos, photo_t=photo_t, photo=photo,
-                gps_v=vg, gal_v=ve,
-                spp_rms=np.array(rms), gps_rms=gr, gal_rms=er, b=np.array(b),
-                gps_ids=ids[gps], gal_ids=ids[gal])
+    return dict(t=t, gps=gps_pos, gal=gal_pos, gps_v=vg, gal_v=ve,
+                gps_rms=gr, gps_ids=ids[gps], gal_ids=ids[gal])
