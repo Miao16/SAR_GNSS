@@ -7,11 +7,11 @@ from unittest.mock import patch
 
 import numpy as np
 
-from experiment import range_stats, scene_positions, two_points
-from gnss import C, DATA, fix, read_obs, solve, tdcp
-from run import pair_score
-from prepare import RADAR, RADAR_URL, download_archive, prepare_radar, read_radar
-from sar import DR, FC, R0, TIME, backproject, compress, entropy, fmcw_profiles, oversample, simulate
+from src.autofocus import scene_positions
+from src.experiment import range_stats, resolved
+from src.gnss import C, DATA, fix, read_obs, solve, tdcp
+from src.radar import RADAR, RADAR_URL, download_archive, prepare_radar, read_radar
+from src.sar import DR, FC, R0, TIME, backproject, compress, entropy, fmcw_profiles, oversample, simulate
 
 
 class NavigationTest(unittest.TestCase):
@@ -67,17 +67,17 @@ class NavigationTest(unittest.TestCase):
 
     @patch("builtins.print")
     def test_changed_archive_is_rejected(self, _):
-        with tempfile.TemporaryDirectory() as tmp, patch("prepare.RADAR", Path(tmp)/"sar.safetensors"):
+        with tempfile.TemporaryDirectory() as tmp, patch("src.radar.RADAR", Path(tmp)/"sar.safetensors"):
             bad = Path(tmp) / "sar.zip.part"
             bad.write_bytes(b"incomplete")
             with self.assertRaisesRegex(ValueError, "文件头"):
                 read_radar(bad)
-            with patch("prepare.RADAR_BYTES", bad.stat().st_size), self.assertRaisesRegex(ValueError, "校验失败"):
+            with patch("src.radar.RADAR_BYTES", bad.stat().st_size), self.assertRaisesRegex(ValueError, "校验失败"):
                 prepare_radar()
             self.assertFalse(bad.exists())
 
     def test_resume_radar_download(self):
-        with tempfile.TemporaryDirectory() as tmp, patch("prepare.urlopen") as get:
+        with tempfile.TemporaryDirectory() as tmp, patch("src.radar.urlopen") as get:
             part = Path(tmp) / "sar.zip.part"
             part.write_bytes(b"ab")
             response = get.return_value.__enter__.return_value
@@ -91,7 +91,7 @@ class NavigationTest(unittest.TestCase):
             self.assertEqual(get.call_args.args[0].get_header("Range"), "bytes=2-")
 
     def test_resume_interrupted_download(self):
-        with tempfile.TemporaryDirectory() as tmp, patch("prepare.urlopen") as get:
+        with tempfile.TemporaryDirectory() as tmp, patch("src.radar.urlopen") as get:
             part = Path(tmp) / "sar.zip.part"
             response = get.return_value.__enter__.return_value
             response.status = 206
@@ -111,21 +111,11 @@ class NavigationTest(unittest.TestCase):
 
 
 class ImagingTest(unittest.TestCase):
-    def test_two_points_resolve_with_longer_aperture(self):
-        _, _, x, short, full = two_points()
-        self.assertAlmostEqual(x[short.argmax()], 0.)
-        for sign in (-1, 1):
-            side = sign*x > 0
-            self.assertAlmostEqual(x[side][full[side].argmax()], sign*0.25, delta=0.02)
-        self.assertLess(full[x == 0].item(), 0.4*full.max())
-        self.assertEqual(pair_score(x, full)[2], 1)
-        self.assertEqual(pair_score(x, short)[2], 0)
-
     def test_pair_requires_both_position_and_contrast(self):
         x = np.arange(-2, 3)/4
-        self.assertEqual(pair_score(x, np.array([0., 1., .8, 1., 0.]))[2], 0)
-        self.assertEqual(pair_score(2*x, np.array([0., 1., .1, 1., 0.]))[2], 0)
-        self.assertEqual(pair_score(x, np.array([0., 1., .5, .2, 0.]))[2], 0)
+        self.assertFalse(resolved(x, np.array([0., 1., .8, 1., 0.])))
+        self.assertFalse(resolved(2*x, np.array([0., 1., .1, 1., 0.])))
+        self.assertFalse(resolved(x, np.array([0., 1., .5, .2, 0.])))
 
     def test_delay_and_phase_can_be_separated(self):
         profiles = np.array([[0., 1., 2., 3.]])

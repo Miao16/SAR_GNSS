@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from scipy.interpolate import CubicSpline, make_interp_spline
 
-DATA = Path(__file__).resolve().parent / "data"
+DATA = Path(__file__).resolve().parents[1] / "data"
 C = 299792458.0
 L1 = 1575.42e6
 L2 = 1227.60e6
@@ -150,6 +150,5 @@ def solve(data=DATA, stride=1):
     gal_pos, _ = tdcp(sat[:, gal], phase[:, gal], sin_el[:, gal], start)
     gal_pos += photo[0]-CubicSpline(t, gal_pos)(photo_t[0])
     vg = velocity(t, gps_pos, sat[:, gps], d1[:, gps], corr[:, gps], sin_el[:, gps])
-    ve = velocity(t, gal_pos, sat[:, gal], d1[:, gal], corr[:, gal], sin_el[:, gal])
-    return dict(t=t, gps=gps_pos, gal=gal_pos, gps_v=vg, gal_v=ve,
+    return dict(t=t, gps=gps_pos, gal=gal_pos, gps_v=vg,
                 gps_rms=gr, gps_ids=ids[gps], gal_ids=ids[gal])

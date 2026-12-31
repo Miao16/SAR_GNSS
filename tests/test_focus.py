@@ -2,20 +2,18 @@ import unittest
 
 import numpy as np
 
-from autofocus import GRID, cuts, estimate, half_energy, metrics, modes, objective, strips
-from experiment import MIDDLE, PAIR, centered, chord_departure, interpolants, local_axes
-from gnss import C, L1, solve, velocity
-from run import pair_score
-from sar import backproject, compress, oversample, simulate
+from src.autofocus import GRID, cuts, estimate, half_energy, modes, objective, strips
+from src.experiment import MIDDLE, PAIR, centered, compare, interpolants, local_axes, resolved, trajectories
+from src.gnss import C, L1, solve, velocity
+from src.sar import backproject, compress, entropy, oversample, simulate
 
 
 class InterpolationTest(unittest.TestCase):
-    def test_midpoint_from_endpoint_velocities(self):
-        pos = np.array([[6e6, i, 0.] for i in range(5)])
-        vel = np.array([[0., 2.5, i] for i in range(5)])
-        # 航向沿 y 轴，横航向为 z 轴。横向速度增量为 1 m/s。
-        expected = .4/8*480/np.hypot(480, 150)
-        np.testing.assert_allclose(chord_departure(np.arange(5)*.4, pos, vel), expected)
+    def test_double_point_comparison(self):
+        images, _, profiles, hits = compare()
+        np.testing.assert_array_equal(hits.sum(axis=0), [10, 25, 29])
+        for i, image in enumerate(images.values()):
+            np.testing.assert_allclose(image[len(image)//2], profiles[15, i], atol=1e-10)
 
     def test_doppler_with_satellite_motion_and_clock_drift(self):
         t = np.arange(5)*0.4
@@ -57,17 +55,15 @@ class InterpolationTest(unittest.TestCase):
         self.assertLess(rms(paths["velocity"]), rms(paths["linear"]))
 
     def test_crossed_trajectories_on_same_echo(self):
-        ref = solve()
-        axes = local_axes(ref["gal"])
-        truth = centered(interpolants(ref, axes, "gal")["spline"], MIDDLE)
-        paths = interpolants(solve(stride=2), axes)
+        reference, paths = trajectories()
+        truth = centered(reference, MIDDLE)
         line, speed = [centered(paths[k], MIDDLE) for k in ("linear", "velocity")]
         rc = oversample(compress(simulate(truth, PAIR, seed=MIDDLE)))
         x = np.arange(-1800, 1801)/100
         for gate in (line, speed):
             for phase, expected in ((line, 0), (speed, 1)):
                 cut = abs(backproject(rc, gate, x, 0., phase_pos=phase))
-                self.assertEqual(pair_score(x, cut)[2], expected)
+                self.assertEqual(resolved(x, cut), expected)
 
 
 class AutofocusTest(unittest.TestCase):
@@ -85,6 +81,7 @@ class AutofocusTest(unittest.TestCase):
         other[:, col+1] = 100
         rows = list(cuts({"spline": img, "focused": other}))
         np.testing.assert_allclose([r[1] for r in rows], GRID[col])
+        np.testing.assert_allclose([r[2].sum() for r in rows], 1.)
         np.testing.assert_allclose([r[-1] for r in rows], [0.6, 0.2])
 
     def test_spatial_split(self):
@@ -113,5 +110,5 @@ class AutofocusTest(unittest.TestCase):
         c = estimate(corrupted)
         before = corrupted.sum(axis=0)
         after = np.exp(1j*(d @ c)) @ corrupted
-        self.assertLess(metrics(after)[0], metrics(before)[0])
+        self.assertLess(entropy(after), entropy(before))
         self.assertGreater(np.mean(np.cos(d @ c-error)), 0.99)

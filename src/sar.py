@@ -3,7 +3,7 @@ import numpy as np
 from scipy.fft import rfft
 from scipy.signal import fftconvolve, resample
 
-from gnss import C
+from .gnss import C
 
 FC, BW, FS = 5.4e9, 180e6, 320e6
 PRF, T = 256, 4
@@ -96,8 +96,3 @@ def entropy(image):
         raise ValueError("图像没有有限的正能量")
     p = power[power > 0]/total
     return -(p*np.log(p)).sum()
-
-
-def contrast(image):
-    power = np.abs(image)**2
-    return power.std()/power.mean()

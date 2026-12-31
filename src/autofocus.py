@@ -3,8 +3,8 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.optimize import minimize
 
-from experiment import scene_positions
-from sar import C, backproject, contrast, entropy, fmcw_profiles, pulse_terms
+from .radar import prepare_radar, read_radar
+from .sar import C, backproject, fmcw_profiles, pulse_terms
 
 N = 8000
 BLOCK = 100
@@ -63,24 +63,15 @@ def phase_images(rc, pos, x, r0, dr, k, w):
     for i, term in enumerate(pulse_terms(rc, pos, xs, ys[:, None], r0, dr, k)):
         blocks[i//BLOCK] += term*w[i]
     blocks = blocks.reshape(len(blocks), -1)
-    single = estimate(blocks, (32,))
-    staged = estimate(blocks)
-    phase = modes(N, 32) @ np.stack([single, staged]).T
+    phase = modes(N, 32) @ estimate(blocks)
 
     # 子孔径近似只用于估计，成像时逐次扫频施加平滑相位。
-    weight = w[:, None]*np.exp(1j*phase)
-    base, once, final = np.zeros((3, len(x), len(x)), complex)
+    weight = w*np.exp(1j*phase)
+    base, final = np.zeros((2, len(x), len(x)), complex)
     for i, term in enumerate(pulse_terms(rc, pos, x, x[:, None], r0, dr, k)):
         base += term*w[i]
-        once += term*weight[i, 0]
-        final += term*weight[i, 1]
-    return {"spline": base, "single": once, "focused": final}, phase
-
-
-def metrics(img):
-    power = np.sort((abs(img)**2).ravel())
-    share = 100*power[-round(0.01*len(power)):].sum()/power.sum()
-    return entropy(img), contrast(img), share, 20*np.log10(abs(img).max())
+        final += term*weight[i]
+    return {"spline": base, "focused": final}
 
 
 def half_energy(power):
@@ -100,10 +91,22 @@ def cuts(images):
     for key, image in images.items():
         power = abs(image[:, col])**2
         left, right = half_energy(power)
-        yield [key, GRID[col], GRID[power.argmax()], (right-left)*0.2]
+        yield key, GRID[col], power/power.sum(), (right-left)*0.2
 
 
-def measured_aperture(meta, radar, start):
+def scene_positions(pos):
+    center = np.array([970., -636., 0.])
+    u = center/np.linalg.norm(center)
+    axes = np.array([u, [-u[1], u[0], 0], [0., 0., 1.]])
+    origin = [*pos[:4000, :2].astype(float).mean(0), 0.]
+    return (pos-origin-center) @ axes.T
+
+
+def measured_aperture():
+    prepare_radar()
+    meta, radar = read_radar()
+    # 使用末段 40–48 s 的实测回波，直线和样条共享全程定位节点。
+    start = 40000
     ix = np.arange(start, start+N)
     nodes = np.arange(0, 48001, 400)  # 2.5 Hz，末端节点为 48 s
     p = scene_positions(radar["pos"])
@@ -113,15 +116,5 @@ def measured_aperture(meta, radar, start):
     k = 4*np.pi*meta["fc"]/C
     w = np.hanning(N)
     w /= w.sum()
-    images, phase = phase_images(rc, spline, GRID, r0, dr, k, w)
-    stats = []
-    train, test = strips(GRID)
-    for key, path in (("linear", line), ("spline", spline), ("record", p[ix])):
-        if key != "spline":
-            images[key] = backproject(rc, path, GRID, GRID[:, None], r0, dr, k, w)
-        error = np.linalg.norm(path, axis=1)-np.linalg.norm(p[ix], axis=1)
-        stats.append([key, 1000*np.sqrt(np.mean(error**2))])
-    scores = [[area, name, *metrics(images[name][:, keep])]
-              for area, keep in (("estimate", train), ("test", test))
-              for name in ("linear", "spline", "record", "single", "focused")]
-    return images, phase, stats, scores
+    linear = backproject(rc, line, GRID, GRID[:, None], r0, dr, k, w)
+    return {"linear": linear, **phase_images(rc, spline, GRID, r0, dr, k, w)}

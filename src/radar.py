@@ -8,7 +8,7 @@ from zipfile import ZipFile
 
 import numpy as np
 
-from gnss import DATA
+from .gnss import DATA
 
 RADAR_URL = "https://hforsten.com/sar.safetensors.zip"
 RADAR_HASH = "2fbcb399eb87ce27a081d481ca21cc37aa7306074044d27a60f14130d9d1d624"
@@ -82,8 +82,3 @@ def read_radar(path=RADAR):
     if not np.all(np.diff(arrays["counts"]) == 1) or not np.isfinite([arrays["pos"], arrays["att"]]).all():
         raise ValueError("扫频计数不连续或位置姿态缺失")
     return meta, arrays
-
-
-if __name__ == "__main__":
-    prepare_radar()
-    read_radar()

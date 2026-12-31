@@ -3,7 +3,9 @@ __pycache__/
 .pytest_cache/
 *.pyc
 build/
+dist/
 report/
+figures/
 results/
 data/*
 !data/SOURCES.md
